@@ -10,15 +10,15 @@
  *  so this needs to be generous to avoid false "completed" state. */
 export const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000 // 5 minutes
 
+/** How long a session with a pending tool or a running background agent may stay
+ *  quiet before it is given up as abandoned (ms), e.g. because the CLI was killed. */
+export const ABANDONED_TIMEOUT_MS = 2 * 60 * 60 * 1000 // 2 hours
+
 /** Interval between active-session directory scans (ms) */
 export const SCAN_INTERVAL_MS = 1000
 
 /** Fallback poll interval when fs.watch might miss events (ms) */
 export const POLL_FALLBACK_MS = 3000
-
-/** Delay before assuming a pending tool is waiting for permission (ms).
- *  Must be long enough that normal tool execution won't trigger it. */
-export const PERMISSION_DETECT_MS = 5000
 
 /** JSONL files modified within this many seconds are considered active
  *  at discovery time. Must be longer than INACTIVITY_TIMEOUT_MS to avoid
@@ -175,6 +175,14 @@ export const FILE_TOOLS = ['Read', 'Edit', 'Write', 'Glob', 'Grep'] as const
 
 /** Pattern-based tools (discovery type = 'pattern' instead of 'file') */
 export const PATTERN_TOOLS = ['Glob', 'Grep'] as const
+
+/** Tools that by nature wait for the user, with the message shown meanwhile.
+ *  The last one is Codex's; the rest are Claude Code's. */
+export const USER_INPUT_TOOLS: ReadonlyMap<string, string> = new Map([
+  ['AskUserQuestion', 'Waiting for your answer'],
+  ['ExitPlanMode', 'Waiting for plan approval'],
+  ['request_user_input', 'Waiting for your answer'],
+])
 
 // ─── Utilities ───────────────────────────────────────────────────────────────
 

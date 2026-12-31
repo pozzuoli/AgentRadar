@@ -9,16 +9,17 @@ import * as path from 'path'
 import * as os from 'os'
 
 import { HookServer } from '../extension/src/hook-server'
-import { AgentEvent, SessionInfo, WatchedSession } from '../extension/src/protocol'
+import { AgentEvent, ExtensionToWebviewMessage, SessionInfo, WatchedSession } from '../extension/src/protocol'
 import { TranscriptParser } from '../extension/src/transcript-parser'
 import { readNewFileLines, foldPathCase } from '../extension/src/fs-utils'
-import { scanSubagentsDir, readSubagentNewLines, newestSubagentMtime } from '../extension/src/subagent-watcher'
+import { scanSubagentsDir, readSubagentNewLines, newestSubagentMtime, catchUpSubagents, emitRunningSubagents } from '../extension/src/subagent-watcher'
 import { followSession } from '../extension/src/session-relocation'
-import { handlePermissionDetection } from '../extension/src/permission-detection'
+import { reportWaitingForUser } from '../extension/src/permission-detection'
+import { closeEndedSession, hasOpenWork, restartInactivityTimer } from '../extension/src/session-liveness'
 import { CodexSessionWatcher } from '../extension/src/codex-session-watcher'
-import { HookSessionTracker } from '../extension/src/hook-sessions'
+import { HookSessionTracker, isSessionEnd, routeHookEvent } from '../extension/src/hook-sessions'
 import {
-  INACTIVITY_TIMEOUT_MS, SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
+  SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
   SESSION_ID_DISPLAY, SYSTEM_PROMPT_BASE_TOKENS, ORCHESTRATOR_NAME,
   HOOK_SERVER_NOT_STARTED, WORKSPACE_HASH_LENGTH,
 } from '../extension/src/constants'
@@ -121,14 +122,13 @@ const parser = new TranscriptParser({
   getSession: (sessionId: string) => sessions.get(sessionId),
   fireSessionLifecycle: (event) => broadcastSessionLifecycle(event.type, event.sessionId, event.label),
   emitContextUpdate,
-  scanSubagents: (sessionId: string) => scanSubagentsDir(watcherDelegate, parser, sessionId),
+  scanSubagents: (sessionId: string) => catchUpSubagents(watcherDelegate, parser, sessionId),
 })
 
 const watcherDelegate = {
   emit: emitEvent,
   elapsed,
   getSession: (sessionId: string) => sessions.get(sessionId),
-  getLastActivityTime: (sessionId: string) => sessions.get(sessionId)?.lastActivityTime,
   resetInactivityTimer: (sessionId: string) => resetInactivityTimer(sessionId),
 }
 
@@ -150,20 +150,20 @@ function resetInactivityTimer(sessionId: string) {
     broadcastSessionLifecycle('started', sessionId, session.label)
   }
 
-  if (session.inactivityTimer) clearTimeout(session.inactivityTimer)
-  session.inactivityTimer = setTimeout(() => {
+  restartInactivityTimer(session, () => hasOpenWork(session, parser), (abandoned) => {
     if (!session.sessionCompleted && session.sessionDetected) {
-      log(`[session] ${sessionId.slice(0, SESSION_ID_DISPLAY)} inactive`)
+      log(`[session] ${sessionId.slice(0, SESSION_ID_DISPLAY)} ${abandoned ? 'abandoned' : 'inactive'}`)
       session.sessionCompleted = true
+      if (abandoned) parser.settleSession(session)
       broadcastEvent({
         time: elapsed(sessionId),
         type: 'agent_complete',
-        payload: { name: ORCHESTRATOR_NAME },
+        payload: { name: ORCHESTRATOR_NAME, ...(abandoned ? { sessionEnd: true } : {}) },
         sessionId,
       })
       broadcastSessionLifecycle('ended', sessionId, session.label)
     }
-  }, INACTIVITY_TIMEOUT_MS)
+  })
 }
 
 function watchSession(sessionId: string, filePath: string) {
@@ -180,12 +180,13 @@ function watchSession(sessionId: string, filePath: string) {
     inactivityTimer: null,
     subagentWatchers: new Map(),
     spawnedSubagents: new Set(),
+    finishedSubagentIds: new Set(),
+    workflowJournals: new Map(),
     inlineProgressAgents: new Set(),
     subagentsDirWatcher: null, subagentsDir: null,
     label: defaultLabel, labelSet: false,
     model: null,
     modelDetectedAgents: new Map(),
-    permissionTimer: null, permissionEmitted: false,
     contextBreakdown: { systemPrompt: SYSTEM_PROMPT_BASE_TOKENS, userMessages: 0, toolResults: 0, reasoning: 0, subagentResults: 0 },
   }
   sessions.set(sessionId, session)
@@ -208,6 +209,9 @@ function watchSession(sessionId: string, filePath: string) {
 
   emitContextUpdate(ORCHESTRATOR_NAME, session, sessionId)
   parser.emitCatchUpEntries(catchUpEntries, session, sessionId)
+  parser.emitPendingToolCalls(ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
+  emitRunningSubagents(watcherDelegate, parser, session)
+  reportWaitingForUser(watcherDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
 
   const watchTranscript = () => fs.watch(session.filePath, (eventType) => {
     if (eventType === 'change') readNewLines(sessionId)
@@ -243,13 +247,43 @@ function readNewLines(sessionId: string) {
   if (!result) return
   session.fileSize = result.newSize
   session.fileTail = result.tail
+  // First, so a session that had ended is active again before its new events
+  resetInactivityTimer(sessionId)
   for (const line of result.lines) {
     parser.processTranscriptLine(line, ORCHESTRATOR_NAME, session.pendingToolCalls, session.seenToolUseIds, sessionId, session.seenMessageHashes)
   }
 
-  handlePermissionDetection(watcherDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, session, sessionId, session.sessionCompleted, true)
+  reportWaitingForUser(watcherDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
   scanSubagentsDir(watcherDelegate, parser, sessionId)
-  resetInactivityTimer(sessionId)
+}
+
+// ─── Hook events ────────────────────────────────────────────────────────────
+
+/** Tool events of a watched session also come from its transcript, which is buffered. */
+const TRANSCRIPT_EVENTS = new Set<AgentEvent['type']>(['agent_spawn', 'tool_call_start', 'tool_call_end'])
+
+const hookRouting = {
+  watcher: {
+    isActive: () => [...sessions.values()].some(s => s.sessionDetected),
+    isSessionActive: (sessionId: string) => !!sessions.get(sessionId)?.sessionDetected,
+  },
+  // Buffered events are replayed to clients that connect later
+  panel: {
+    sendEvent: (event: AgentEvent) => {
+      if (sessions.has(event.sessionId ?? '') && TRANSCRIPT_EVENTS.has(event.type)) {
+        broadcast(JSON.stringify({ type: 'agent-event', event }))
+      } else {
+        broadcastEvent(event)
+      }
+    },
+    postMessage: (message: ExtensionToWebviewMessage) => broadcast(JSON.stringify(message)),
+  },
+}
+
+function handleHookEvent(event: AgentEvent) {
+  routeHookEvent(event, hookRouting.watcher, hookSessions, hookRouting.panel)
+  const session = event.sessionId ? sessions.get(event.sessionId) : undefined
+  if (session && isSessionEnd(event)) closeEndedSession(session, parser)
 }
 
 // ─── Session scanner ────────────────────────────────────────────────────────
@@ -385,20 +419,7 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
       throw new Error('Failed to start hook server (port in use)')
     }
 
-    hookServer.onEvent((event: AgentEvent) => {
-      const sessionId = event.sessionId
-      if (!sessionId || sessions.get(sessionId)?.sessionDetected) {
-        broadcast(JSON.stringify({ type: 'agent-event', event }))
-        return
-      }
-      // No transcript watched for this session: give it its own tab, and
-      // buffer its events so a client connecting later can replay them.
-      const change = hookSessions.record(event)
-      const label = hookSessions.get(sessionId)?.label ?? ''
-      if (change === 'started') broadcastSessionLifecycle('started', sessionId, label)
-      broadcastEvent(event)
-      if (change === 'ended') broadcastSessionLifecycle('ended', sessionId, label)
-    })
+    hookServer.onEvent(handleHookEvent)
 
     writeDiscoveryFile(hookPort, workspace)
 
@@ -495,6 +516,8 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
           session.fileWatcher?.close()
           if (session.pollTimer) clearInterval(session.pollTimer)
           if (session.inactivityTimer) clearTimeout(session.inactivityTimer)
+          session.subagentsDirWatcher?.close()
+          for (const sub of session.subagentWatchers.values()) sub.watcher?.close()
         }
       }
       codexWatcher?.dispose()

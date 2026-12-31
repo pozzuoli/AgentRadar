@@ -36,7 +36,7 @@ export function filterOrchestratorCompletion(event: AgentEvent): AgentEvent | nu
   return { ...event, type: 'agent_idle' }
 }
 
-function isSessionEnd(event: AgentEvent): boolean {
+export function isSessionEnd(event: AgentEvent): boolean {
   return event.type === 'agent_complete' && !!event.payload?.sessionEnd
 }
 

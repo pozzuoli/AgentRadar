@@ -35,6 +35,8 @@ export interface Agent {
    *  Drives context-window sizing and the per-family cost rate. */
   model?: string
   currentTool?: string
+  /** While waiting_permission: the agent was idle when the prompt came up. */
+  idleBeforePrompt?: boolean
   task?: string
   spawnTime: number
   completeTime?: number

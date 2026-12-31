@@ -1,12 +1,14 @@
 import type { ContextBreakdown } from '@/lib/agent-types'
 import type { ConversationMessage } from './types'
 import { appendConversation, asString, asNumber, LABEL_LEN_NAME, LABEL_LEN_TASK, LABEL_LEN_BUBBLE, MAX_BUBBLES } from './types'
-import type { MutableEventState } from './process-event'
+import { resumeAgent } from './handle-agent-events'
+import type { MutableEventState, ProcessEventContext } from './process-event'
 
 export function handleMessage(
   payload: Record<string, unknown>,
   currentTime: number,
   state: MutableEventState,
+  ctx: ProcessEventContext,
 ): void {
   const agentName = asString(payload.agent)
   const content = asString(payload.content)
@@ -52,6 +54,9 @@ export function handleMessage(
     if (Object.keys(updates).length > 0) {
       state.agents.set(agentName, { ...msgAgent, ...updates })
     }
+    if (msgAgent.state === 'idle' || msgAgent.state === 'waiting_permission') {
+      resumeAgent(agentName, currentTime, state, ctx)
+    }
   }
 
   appendConversation(state.conversations, agentName, { type: msgType, content, timestamp: currentTime })
@@ -77,7 +82,9 @@ export function handleContextUpdate(
       tokensUsed: tokens,
       tokensMax: tokensMaxOverride ?? agent.tokensMax,
       contextBreakdown: breakdown || agent.contextBreakdown,
-      state: agent.state === 'complete' ? 'complete' : 'thinking'
+      // Token counts say nothing about what the agent is doing: an idle or
+      // waiting agent stays so. Only the brief error flash ends here.
+      state: agent.state === 'error' ? 'thinking' : agent.state,
     })
   }
 }

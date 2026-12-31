@@ -89,6 +89,15 @@ export function edgeId(from: string, to: string): string {
   return `edge-${from}-${to}`
 }
 
+/** The agent's most recently started tool call that is still running. */
+export function findRunningTool(state: Pick<SimulationState, 'toolCalls'>, agentId: string): ToolCallNode | undefined {
+  let latest: ToolCallNode | undefined
+  for (const tc of state.toolCalls.values()) {
+    if (tc.agentId === agentId && tc.state === 'running') latest = tc
+  }
+  return latest
+}
+
 // ── Safe payload extraction helpers ──────────────────────────────────
 export function asString(v: unknown, fallback = ''): string { return typeof v === 'string' ? v : fallback }
 export function asNumber(v: unknown, fallback = 0): number { return typeof v === 'number' ? v : fallback }

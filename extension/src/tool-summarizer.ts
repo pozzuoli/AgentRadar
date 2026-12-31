@@ -216,7 +216,8 @@ export function buildDiscovery(
   }
 }
 
-/** Heuristic error detection in tool output */
+/** Heuristic error detection in tool output. Last resort for Codex output that
+ *  carries no exit code; Claude Code flags failed calls itself (`is_error`). */
 export function detectError(content: string): boolean {
   const lower = content.toLowerCase()
   const patterns = [

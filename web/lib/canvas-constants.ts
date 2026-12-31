@@ -73,8 +73,11 @@ export const TOOL_CARD_H = 36
 
 /** Seconds a completed tool call stays visible before fading */
 export const TOOL_MIN_DISPLAY_S = 4.0
-/** Seconds before an orphan running tool fades out */
-export const TOOL_MAX_RUNNING_S = 10
+/** Seconds before an orphan running tool fades out. Slow tools are normal, so this is
+ *  as long as the watchers keep a session with a pending tool open. */
+export const TOOL_MAX_RUNNING_S = 2 * 60 * 60
+/** Running tool cards show their elapsed time from this many seconds on */
+export const TOOL_ELAPSED_MIN_S = 5
 /** Seconds a discovery card stays visible before fading */
 export const DISCOVERY_HOLD_S = 8
 /** Speed multiplier for discovery lerp toward target position */

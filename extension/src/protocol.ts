@@ -73,9 +73,12 @@ export interface TranscriptEntry {
   sessionId: string
   type: string
   uuid?: string
+  timestamp?: string
   message: {
+    id?: string
     role: string
     model?: string
+    stop_reason?: string | null
     content: Array<TranscriptContentBlock> | string
   }
 }
@@ -91,6 +94,8 @@ export interface ToolResultBlock {
   type: 'tool_result'
   tool_use_id: string
   content: string | Array<{ text?: string; type?: string }>
+  /** Set by Claude Code when the call failed; missing or false otherwise. */
+  is_error?: boolean
 }
 
 export interface ThinkingBlock {
@@ -151,6 +156,11 @@ export interface PendingToolCall {
   args: string
   filePath?: string
   startTime: number
+  inputData?: Record<string, unknown>
+  /** Id of the assistant message that made the call, when known. */
+  messageId?: string
+  /** The background task a TaskStop call is about. */
+  taskId?: string
 }
 
 // ─── Session Types ──────────────────────────────────────────────────────────
@@ -163,12 +173,15 @@ export interface SubagentState {
   agentName: string
   pendingToolCalls: Map<string, PendingToolCall>
   seenToolUseIds: Set<string>
-  permissionTimer: NodeJS.Timeout | null
-  permissionEmitted: boolean
   spawnEmitted: boolean
-  /** Node has been completed (Workflow subagents complete when their Workflow
-   *  tool_result arrives). Cleared if the transcript starts growing again. */
+  /** The agent has finished. Cleared if the transcript starts growing again
+   *  (a finished agent can be resumed with a new message). */
   completed: boolean
+  /** `completed` was set because the session went quiet or ended, not because the
+   *  agent reported its finish: it may simply carry on. */
+  abandoned?: boolean
+  /** The Agent/Task call that launched this agent, from its .meta.json. */
+  toolUseId?: string
 }
 
 /** State tracked for a single watched Claude Code session */
@@ -189,8 +202,13 @@ export interface WatchedSession {
   lastActivityTime: number
   inactivityTimer: NodeJS.Timeout | null
   subagentWatchers: Map<string, SubagentState>
-  /** Names of subagents already spawned (by transcript parser or file watcher) — prevents duplicate spawns */
+  /** Names of subagents with a live node, spawned by transcript parser or file watcher.
+   *  Prevents duplicate spawns; a name is removed when its node completes. */
   spawnedSubagents: Set<string>
+  /** Ids (as in `agent-<id>.jsonl`) of subagents known to have finished. */
+  finishedSubagentIds: Set<string>
+  /** Read positions of Workflow run journals, keyed by path. */
+  workflowJournals: Map<string, { fileSize: number; fileTail: string }>
   /** Subagent names currently receiving inline progress events — file watcher skips these */
   inlineProgressAgents: Set<string>
   subagentsDirWatcher: import('fs').FSWatcher | null
@@ -200,8 +218,6 @@ export interface WatchedSession {
   model: string | null
   /** Maps agent names to their last emitted model ID — re-emits on model change */
   modelDetectedAgents: Map<string, string>
-  permissionTimer: NodeJS.Timeout | null
-  permissionEmitted: boolean
   contextBreakdown: {
     systemPrompt: number
     userMessages: number

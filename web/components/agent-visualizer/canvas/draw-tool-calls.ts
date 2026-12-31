@@ -1,6 +1,7 @@
 import { ToolCallNode } from '@/lib/agent-types'
 import { COLORS, withAlpha } from '@/lib/colors'
-import { TOOL_MAX_CARD_W, TOOL_DRAW } from '@/lib/canvas-constants'
+import { TOOL_ELAPSED_MIN_S, TOOL_MAX_CARD_W, TOOL_DRAW } from '@/lib/canvas-constants'
+import { formatElapsed } from '@/lib/utils'
 import { truncateText } from './draw-misc'
 import { measureTextCached } from './render-cache'
 
@@ -8,6 +9,7 @@ export function drawToolCalls(
   ctx: CanvasRenderingContext2D,
   toolCalls: Map<string, ToolCallNode>,
   time: number,
+  simTime: number,
   selectedToolCallId?: string | null,
 ) {
   for (const [id, tool] of toolCalls) {
@@ -19,7 +21,10 @@ export function drawToolCalls(
     ctx.globalAlpha = tool.opacity
 
     ctx.font = `${TOOL_DRAW.fontSize}px monospace`
-    const toolLabel = `${tool.toolName}: ${tool.args}`
+    const elapsed = simTime - tool.startTime
+    const toolLabel = isRunning && elapsed >= TOOL_ELAPSED_MIN_S
+      ? `${tool.toolName} ${formatElapsed(elapsed)}: ${tool.args}`
+      : `${tool.toolName}: ${tool.args}`
     const label = truncateText(ctx, toolLabel, TOOL_MAX_CARD_W - 12)
     const textWidth = Math.min(measureTextCached(ctx, label) + 12, TOOL_MAX_CARD_W)
     const cardW = Math.max(60, textWidth)

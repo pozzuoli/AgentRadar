@@ -10,6 +10,15 @@ export function formatTokens(tokens: number): string {
   return `${Math.floor(tokens / 1000)}k`
 }
 
+/** Format a duration for display (e.g. 42 → '42s', 185 → '3m 05s', 3720 → '1h 02m') */
+export function formatElapsed(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds))
+  const pad = (n: number) => String(n).padStart(2, '0')
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m ${pad(s % 60)}s`
+  return `${Math.floor(s / 3600)}h ${pad(Math.floor((s % 3600) / 60))}m`
+}
+
 /** Truncate a file path to the last N segments (e.g. '/a/b/c/d.ts' → 'b/c/d.ts') */
 export function truncatePath(path: string, segments = 3): string {
   return path.split('/').slice(-segments).join('/')

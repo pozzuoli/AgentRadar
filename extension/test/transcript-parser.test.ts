@@ -35,6 +35,8 @@ function makeSession(): WatchedSession {
     inactivityTimer: null,
     subagentWatchers: new Map(),
     spawnedSubagents: new Set(),
+    finishedSubagentIds: new Set(),
+    workflowJournals: new Map(),
     inlineProgressAgents: new Set(),
     subagentsDirWatcher: null,
     subagentsDir: null,
@@ -42,8 +44,6 @@ function makeSession(): WatchedSession {
     labelSet: true,
     model: null,
     modelDetectedAgents: new Map(),
-    permissionTimer: null,
-    permissionEmitted: false,
     contextBreakdown: { systemPrompt: 0, userMessages: 0, toolResults: 0, reasoning: 0, subagentResults: 0 },
   }
 }
@@ -86,12 +86,12 @@ function asyncLaunch(resolvedModel = 'claude-sonnet-5[1m]') {
   return { isAsync: true, status: 'async_launched', agentId: 'abc123', description: 'Find callers', resolvedModel }
 }
 
-function taskNotification(toolUseId: string, status = 'completed', result = 'Found 3 callers.') {
+function taskNotification(toolUseId: string, status = 'completed', result = 'Found 3 callers.', taskId = 'abc123') {
   return {
     type: 'user', uuid: `n-${toolUseId}-${status}`, origin: { kind: 'task-notification' },
     message: { role: 'user', content: [
       '<task-notification>',
-      '<task-id>abc123</task-id>',
+      `<task-id>${taskId}</task-id>`,
       `<tool-use-id>${toolUseId}</tool-use-id>`,
       `<status>${status}</status>`,
       '<summary>Agent "Find callers" finished</summary>',
@@ -144,7 +144,7 @@ describe('background subagents (#92)', () => {
     const { events, feed } = setup()
     feed(agentToolUse('toolu_1', 'Find callers'))
     feed(agentToolResult('toolu_1', asyncLaunch()))
-    feed(taskNotification('toolu_bash'))
+    feed(taskNotification('toolu_bash', 'completed', 'exit 0', 'b99'))
     assert.equal(ofType(events, 'agent_complete').length, 0)
 
     feed(taskNotification('toolu_1'))
@@ -245,7 +245,7 @@ describe('tool call ids (#107)', () => {
 describe('parseTaskNotification', () => {
   it('extracts the tool use id, status and result', () => {
     const text = taskNotification('toolu_9', 'killed', 'a &gt; b').message.content as string
-    assert.deepEqual(parseTaskNotification(text), { toolUseId: 'toolu_9', status: 'killed', summary: 'a > b' })
+    assert.deepEqual(parseTaskNotification(text), { toolUseId: 'toolu_9', taskId: 'abc123', status: 'killed', summary: 'a > b' })
   })
 
   it('returns null for other content', () => {

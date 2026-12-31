@@ -7,7 +7,7 @@ import { COLORS } from '@/lib/colors'
 import { AGENT_SPAWN_DISTANCE } from '@/lib/canvas-constants'
 import { withTimelineModel } from '@/lib/timeline-models'
 import { pushTimelineBlock, type ProcessEventContext, type MutableEventState } from './process-event'
-import { edgeId, asString, asBoolean } from './types'
+import { edgeId, asString, asBoolean, findRunningTool, LABEL_LEN_TIMELINE } from './types'
 
 export function handleAgentSpawn(
   payload: Record<string, unknown>,
@@ -23,12 +23,13 @@ export function handleAgentSpawn(
   const runtime = payload.runtime === 'codex' ? 'codex' as const : undefined
 
   // If the agent already exists (e.g. session resuming after inactivity),
-  // reactivate it instead of replacing — preserves accumulated stats.
+  // reactivate it instead of replacing it, to keep its accumulated stats. One that
+  // is still active goes on with what it was doing (hooks can report a spawn late).
   const existing = state.agents.get(name)
   if (existing) {
     state.agents.set(name, {
       ...existing,
-      state: 'idle',
+      state: existing.state === 'complete' ? 'idle' : existing.state,
       ...(task ? { task } : {}),
       ...(model ? { model, tokensMax: ctx.getContextWindowSize(model) } : {}),
       ...(runtime ? { runtime } : {}),
@@ -135,9 +136,11 @@ export function handleAgentComplete(
       entry.endTime = currentTime
     }
 
+    // The main agent completes when its session ends, and everything ends with it.
+    // A subagent can finish before the background agents it launched.
     const agentsToComplete = [name]
     for (const [childId, childAgent] of state.agents) {
-      if (childAgent.parentId === name && childAgent.state !== 'complete') {
+      if (agent.isMain && childId !== name && childAgent.state !== 'complete') {
         state.agents.set(childId, { ...childAgent, state: 'complete', completeTime: currentTime })
         agentsToComplete.push(childId)
         const childEntry = state.timelineEntries.get(childId)
@@ -164,28 +167,88 @@ export function handlePermissionRequested(
 ): void {
   const agentName = asString(payload.agent, 'Orchestrator')
   const agent = state.agents.get(agentName)
-  if (agent && agent.state !== 'complete') {
+  // Reported by both hooks and transcript, and again while the prompt stays open
+  if (agent && agent.state !== 'complete' && agent.state !== 'waiting_permission') {
     state.agents.set(agentName, {
       ...agent,
       state: 'waiting_permission',
+      idleBeforePrompt: agent.state === 'idle',
     })
 
     const entry = state.timelineEntries.get(agentName)
     if (entry) {
-      pushTimelineBlock(entry, currentTime, { type: 'idle', label: 'Permission', color: COLORS.waiting_permission }, ctx)
+      pushTimelineBlock(entry, currentTime, { type: 'idle', label: asString(payload.message, 'Permission'), color: COLORS.waiting_permission }, ctx)
     }
   }
 }
 
+/** Tools that hand over to subagents, whose own calls may need the user. */
+const SUBAGENT_TOOLS = new Set(['Agent', 'Task', 'Workflow'])
+
+/** Prompts are reported for the main agent, whichever agent raised them. If the main
+ *  agent runs no tool of its own the prompt came from a subagent, so a subagent's
+ *  result or completion means it was answered. */
+export function clearAnsweredSubagentPrompt(
+  subagentName: string,
+  currentTime: number,
+  state: MutableEventState,
+  ctx: ProcessEventContext,
+): void {
+  for (const [name, agent] of state.agents) {
+    if (!agent.isMain || agent.state !== 'waiting_permission' || name === subagentName) continue
+    const ownToolRunning = Array.from(state.toolCalls.values())
+      .some(tc => tc.agentId === name && tc.state === 'running' && !SUBAGENT_TOOLS.has(tc.toolName))
+    if (ownToolRunning) continue
+    if (agent.idleBeforePrompt) setIdle(agent, currentTime, state, ctx)
+    else resumeAgent(name, currentTime, state, ctx)
+  }
+}
+
+function setIdle(agent: Agent, currentTime: number, state: MutableEventState, ctx: ProcessEventContext): void {
+  state.agents.set(agent.id, { ...agent, state: 'idle', currentTool: undefined })
+  const entry = state.timelineEntries.get(agent.id)
+  if (entry) {
+    pushTimelineBlock(entry, currentTime, { type: 'idle', label: 'Idle', color: COLORS.idle }, ctx)
+  }
+}
+
+/** Put an agent back to work: on its running tool if it has one, thinking otherwise. */
+export function resumeAgent(
+  agentName: string,
+  currentTime: number,
+  state: MutableEventState,
+  ctx: ProcessEventContext,
+): void {
+  const agent = state.agents.get(agentName)
+  if (!agent) return
+  const running = findRunningTool(state, agentName)
+  state.agents.set(agentName, { ...agent, state: running ? 'tool_calling' : 'thinking', currentTool: running?.toolName })
+  const entry = state.timelineEntries.get(agentName)
+  if (!entry) return
+  pushTimelineBlock(entry, currentTime, running
+    ? { type: 'tool_call', label: `${running.toolName}: ${running.args}`.slice(0, LABEL_LEN_TIMELINE), color: COLORS.tool }
+    : { type: 'thinking', label: 'Thinking...', color: COLORS.thinking }, ctx)
+}
+
+/** The agent's turn is over and it waits for the next prompt. Its subagents are
+ *  left alone: background ones keep running past the end of the turn. */
 export function handleAgentIdle(
   payload: Record<string, unknown>,
+  currentTime: number,
   state: MutableEventState,
+  ctx: ProcessEventContext,
 ): void {
   const idleName = asString(payload.name)
   const idleAgent = state.agents.get(idleName)
-  if (idleAgent && (idleAgent.state === 'tool_calling' || idleAgent.state === 'waiting_permission')) {
-    state.agents.set(idleName, { ...idleAgent, state: 'thinking', currentTool: undefined })
+  if (!idleAgent || idleAgent.state === 'complete') return
+
+  // A turn only ends once its tools have: these ended without a result event
+  for (const [tcId, tc] of state.toolCalls) {
+    if (tc.agentId === idleName && tc.state === 'running') {
+      state.toolCalls.set(tcId, { ...tc, state: 'complete', completeTime: currentTime })
+    }
   }
+  if (idleAgent.state !== 'idle') setIdle(idleAgent, currentTime, state, ctx)
 }
 
 export function handleModelDetected(

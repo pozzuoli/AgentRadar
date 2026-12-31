@@ -5,6 +5,7 @@ import {
   ORCHESTRATOR_NAME, PREVIEW_MAX, RESULT_MAX,
   SESSION_ID_DISPLAY, FAILED_RESULT_MAX, HOOK_MAX_BODY_SIZE,
   SUBAGENT_ID_SUFFIX_LENGTH, HOOK_SERVER_HOST, HOOK_SERVER_NOT_STARTED,
+  USER_INPUT_TOOLS,
   generateSubagentFallbackName,
 } from './constants'
 import { summarizeInput, summarizeResult, extractFilePath, buildDiscovery } from './tool-summarizer'
@@ -23,6 +24,9 @@ const log = createLogger('HookServer')
  * We transform these into AgentEvent format and emit them.
  */
 
+/** Notification hook types sent while a prompt is open and unanswered. */
+const WAITING_NOTIFICATION_TYPES = new Set(['permission_prompt', 'elicitation_dialog', 'elicitation_url_dialog'])
+
 /** Port 0 = let OS assign a random available port */
 
 interface HookPayload {
@@ -35,6 +39,8 @@ interface HookPayload {
   tool_input?: Record<string, unknown>
   tool_use_id?: string
   tool_response?: string | { content: string } | Array<{ text?: string }>
+  // PostToolUseFailure
+  error?: string
   // SubagentStart / SubagentStop
   agent_id?: string
   agent_type?: string
@@ -202,14 +208,14 @@ export class HookServer implements vscode.Disposable {
   }
 
   private handlePreToolUse(payload: HookPayload): void {
-    const agentName = this.resolveAgentName(payload)
-    const toolName = payload.tool_name || 'unknown'
-    const args = summarizeInput(toolName, payload.tool_input)
-
     // If this is the first event and no session start was received, auto-spawn
     if (!this.sessionState.has(payload.session_id)) {
       this.handleSessionStart(payload)
     }
+
+    const agentName = this.resolveAgentName(payload)
+    const toolName = payload.tool_name || 'unknown'
+    const args = summarizeInput(toolName, payload.tool_input)
 
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
@@ -222,6 +228,15 @@ export class HookServer implements vscode.Disposable {
         preview: `${toolName}: ${args}`.slice(0, PREVIEW_MAX),
       },
     }, payload.session_id)
+
+    const waitingMessage = USER_INPUT_TOOLS.get(toolName)
+    if (waitingMessage) {
+      this.emit({
+        time: this.elapsedSeconds(payload.session_id),
+        type: 'permission_requested',
+        payload: { agent: agentName, message: waitingMessage },
+      }, payload.session_id)
+    }
   }
 
   private handlePostToolUse(payload: HookPayload): void {
@@ -250,6 +265,7 @@ export class HookServer implements vscode.Disposable {
   private handlePostToolUseFailure(payload: HookPayload): void {
     const agentName = this.resolveAgentName(payload)
     const toolName = payload.tool_name || 'unknown'
+    const errorMessage = summarizeResult(payload.error ?? payload.tool_response ?? '').slice(0, FAILED_RESULT_MAX)
 
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
@@ -258,8 +274,10 @@ export class HookServer implements vscode.Disposable {
         agent: agentName,
         tool: toolName,
         toolUseId: payload.tool_use_id,
-        result: `[FAILED] ${(payload.tool_response ? summarizeResult(payload.tool_response) : '').slice(0, FAILED_RESULT_MAX)}`,
+        result: `[FAILED] ${errorMessage}`,
         tokenCost: 0,
+        isError: true,
+        errorMessage,
       },
     }, payload.session_id)
   }
@@ -271,24 +289,22 @@ export class HookServer implements vscode.Disposable {
     // which produces the user-facing name.  Emitting a second spawn from the
     // hook creates a duplicate node with a generic name like
     // "general-purpose-ab75a" alongside the correctly-named node.
-    const agentType = payload.agent_type || 'subagent'
     const agentId = payload.agent_id || ''
     const sessionAgents = this.getOrCreateSession(payload.session_id).agentNames
-    const childName = agentId ? `${agentType}-${agentId.slice(-SUBAGENT_ID_SUFFIX_LENGTH)}` : generateSubagentFallbackName(String(Date.now()), sessionAgents.size + 1)
+    const childName = agentId ? this.subagentName(payload.agent_type, agentId) : generateSubagentFallbackName(String(Date.now()), sessionAgents.size + 1)
 
     sessionAgents.set(agentId, childName)
   }
 
   private handleSubagentStop(payload: HookPayload): void {
-    const agentId = payload.agent_id || ''
-    const sessionAgents = this.sessionState.get(payload.session_id)?.agentNames
-    const childName = sessionAgents?.get(agentId) || 'subagent'
-    const parentName = this.resolveAgentName(payload)
+    const childName = payload.agent_id
+      ? this.resolveAgentName(payload)
+      : this.sessionState.get(payload.session_id)?.agentNames.get('') || 'subagent'
 
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
       type: 'subagent_return',
-      payload: { child: childName, parent: parentName, summary: `${payload.agent_type} complete` },
+      payload: { child: childName, parent: ORCHESTRATOR_NAME, summary: `${payload.agent_type} complete` },
     }, payload.session_id)
 
     this.emit({
@@ -299,7 +315,16 @@ export class HookServer implements vscode.Disposable {
   }
 
   private handleNotification(payload: HookPayload): void {
-    if (payload.notification_type !== 'permission_prompt') return
+    // Sent about a minute after Claude finished responding
+    if (payload.notification_type === 'idle_prompt') {
+      this.emit({
+        time: this.elapsedSeconds(payload.session_id),
+        type: 'agent_idle',
+        payload: { name: ORCHESTRATOR_NAME },
+      }, payload.session_id)
+      return
+    }
+    if (!WAITING_NOTIFICATION_TYPES.has(payload.notification_type ?? '')) return
 
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
@@ -312,10 +337,12 @@ export class HookServer implements vscode.Disposable {
     }, payload.session_id)
   }
 
+  /** The main agent finished its turn and waits for the next prompt. Its
+   *  background agents may still be running, so nothing completes here. */
   private handleStop(payload: HookPayload): void {
     this.emit({
       time: this.elapsedSeconds(payload.session_id),
-      type: 'agent_complete',
+      type: 'agent_idle',
       payload: { name: ORCHESTRATOR_NAME },
     }, payload.session_id)
   }
@@ -333,13 +360,19 @@ export class HookServer implements vscode.Disposable {
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
 
+  private subagentName(agentType: string | undefined, agentId: string): string {
+    return `${agentType || 'subagent'}-${agentId.slice(-SUBAGENT_ID_SUFFIX_LENGTH)}`
+  }
+
   private resolveAgentName(payload: HookPayload): string {
-    // If this event has an agent_id, look it up in the session's agent names.
-    if (payload.agent_id) {
-      const name = this.sessionState.get(payload.session_id)?.agentNames.get(payload.agent_id)
-      if (name) return name
-    }
-    return ORCHESTRATOR_NAME
+    // Only subagents have an agent_id. If this one started before we did, its
+    // SubagentStart was missed: name it the same way instead of taking its
+    // events for the main agent's.
+    if (!payload.agent_id) return ORCHESTRATOR_NAME
+    const agentNames = this.sessionState.get(payload.session_id)?.agentNames
+    const name = agentNames?.get(payload.agent_id) ?? this.subagentName(payload.agent_type, payload.agent_id)
+    agentNames?.set(payload.agent_id, name)
+    return name
   }
 
   private emit(event: AgentEvent, sessionId?: string): void {

@@ -27,7 +27,7 @@ import {
 import { createLogger } from './logger'
 import { wireWatcherToPanel } from './session-runtime'
 import type { AgentRuntime } from './session-runtime'
-import { HookSessionTracker, filterOrchestratorCompletion, routeHookEvent } from './hook-sessions'
+import { HookSessionTracker, filterOrchestratorCompletion, isSessionEnd, routeHookEvent } from './hook-sessions'
 
 const log = createLogger('ClaudeRuntime')
 
@@ -74,6 +74,7 @@ export async function startClaudeRuntime(
       const current = VisualizerPanel.getCurrent()
       const panel = current?.isReady ? current : undefined
       const owner = routeHookEvent(event, watcher, hookSessions, panel)
+      if (event.sessionId && isSessionEnd(event)) watcher.closeSession(event.sessionId)
       if (owner === 'hooks') panel?.setConnectionStatus('watching', `Claude Code hooks (:${hookPort})`)
     })
   }
