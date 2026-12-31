@@ -33,10 +33,16 @@ Running many sessions at once? Agent Flow pairs with [Ravenry](https://patoles.g
 ### Quick Start (no VS Code required)
 
 ```bash
-npx agent-flow-app
+git clone https://github.com/pozzuoli/agent-flow.git
+cd agent-flow
+pnpm i
+pnpm run build:app
+node app/dist/app.js
 ```
 
 This starts the visualizer in your browser. Start a Claude Code session in another terminal — events will stream in real-time.
+
+The `agent-flow-app` package on npm is the upstream build, not this fork (see [Privacy](#privacy)).
 
 Options:
 - `--port <number>` — change the server port (default: 3001)
@@ -46,7 +52,7 @@ Options:
 ### Standalone Web App (from source)
 
 ```bash
-git clone https://github.com/patoles/agent-flow.git
+git clone https://github.com/pozzuoli/agent-flow.git
 cd agent-flow
 pnpm i
 pnpm run setup      # configure Claude Code hooks (one-time)
@@ -147,23 +153,9 @@ Want an MCP server for your product, or Claude Code set up for your team? [Work 
 
 Want to reach developers who run Claude Code and Codex every day? [Sponsor Agent Flow](SPONSORING.md).
 
-## Privacy & Telemetry
+## Privacy
 
-Agent Flow ships **opt-out** anonymous usage telemetry, enabled by default only
-in the published `npx agent-flow-app` binary. `pnpm run dev` and the VS Code
-extension emit nothing. Only aggregate events are sent — session count,
-duration, event count, OS/arch, Agent Flow version, distinct model IDs
-observed, which runtimes were watched, and error class names. Prompts, file
-paths, tool calls, user info, and environment variables are never sent.
-
-- **Turn off:** `export AGENT_FLOW_TELEMETRY=false` or `export DO_NOT_TRACK=1`
-  (disabled installs write zero state to disk — no `~/.agent-flow/` directory)
-- **Inspect the payload:** `cat ~/.agent-flow/telemetry/events.jsonl`
-- **Full schema + exact fields:** see the v0.8.1 entry in
-  [extension/CHANGELOG.md](extension/CHANGELOG.md) or the `serialize()` function
-  in [scripts/telemetry.ts](scripts/telemetry.ts)
-- **Reset your anonymous identity:** delete `~/.agent-flow/installation-id` —
-  a fresh random UUIDv4 will be generated on next run
+This fork sends no telemetry. The `agent-flow-app` package on npm is the upstream build, which has telemetry on by default (set `AGENT_FLOW_TELEMETRY=false` to turn it off there).
 
 
 ## License
