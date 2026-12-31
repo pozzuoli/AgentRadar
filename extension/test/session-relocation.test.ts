@@ -39,6 +39,8 @@ function makeSession(filePath: string): WatchedSession {
     inactivityTimer: null,
     subagentWatchers: new Map(),
     spawnedSubagents: new Set(),
+    finishedSubagentIds: new Set(),
+    workflowJournals: new Map(),
     inlineProgressAgents: new Set(),
     subagentsDirWatcher: null,
     subagentsDir: path.join(path.dirname(filePath), SESSION_ID, 'subagents'),
@@ -46,8 +48,6 @@ function makeSession(filePath: string): WatchedSession {
     labelSet: true,
     model: null,
     modelDetectedAgents: new Map(),
-    permissionTimer: null,
-    permissionEmitted: false,
     contextBreakdown: { systemPrompt: 0, userMessages: 0, toolResults: 0, reasoning: 0, subagentResults: 0 },
   }
 }
@@ -81,7 +81,6 @@ beforeEach(() => {
   delegate = {
     emit: (event) => { events.push(event) },
     elapsed: () => 0,
-    getLastActivityTime: () => Date.now(),
     getSession: (id) => (id === SESSION_ID ? session : undefined),
     resetInactivityTimer: () => {},
     fireSessionLifecycle: () => {},
@@ -94,9 +93,7 @@ afterEach(() => {
   session.subagentsDirWatcher?.close()
   for (const state of session.subagentWatchers.values()) {
     state.watcher?.close()
-    if (state.permissionTimer) clearTimeout(state.permissionTimer)
   }
-  if (session.permissionTimer) clearTimeout(session.permissionTimer)
   fs.rmSync(root, { recursive: true, force: true })
 })
 

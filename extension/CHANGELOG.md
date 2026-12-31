@@ -8,6 +8,13 @@
 - The Next.js dev server now listens on `127.0.0.1` only
 - The dev relay now removes its discovery file when its terminal closes (SIGHUP)
 - CI runs the tests on Windows as well as Linux
+- Fix: agent status now follows what Claude Code and Codex report instead of guesses
+  - Slow tools are no longer shown as waiting for permission after 5 seconds. "Waiting" now comes from Claude Code's permission and MCP input notifications (needs the hooks) and from tools that ask the user (`AskUserQuestion`, `ExitPlanMode`, Codex's `request_user_input`). A tool that is just running stays on the canvas and shows its elapsed time
+  - An agent whose turn is over is shown as idle, and its background agents keep running. Before, the standalone app marked the main agent and all its subagents complete on every `Stop`, and the extension showed the idle agent as thinking
+  - Background agents and Workflow agents complete when they really finish, once each. Their finish is now read from every place Claude Code logs it, and for Workflow agents also from the run's journal. This also holds for background agents launched by another subagent, and for a Workflow run stopped with `TaskStop`. An agent resumed after it finished comes back
+  - Attaching to a session, or reopening the panel, shows the agents and tool calls that are already running
+  - Failed tool calls are the ones reported as failed (`is_error`, `PostToolUseFailure`, or the exit code in Codex output). Words like "error:" or "not found" in the output no longer count, except for Codex output without an exit code
+  - A session with a pending tool call or a running background agent is no longer marked complete after 5 quiet minutes. If nothing at all happens for 2 hours it is considered abandoned and ends
 
 ## 0.9.7
 

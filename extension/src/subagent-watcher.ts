@@ -11,22 +11,30 @@
 
 import * as fs from 'fs'
 import * as path from 'path'
-import { AgentEvent, SubagentState, WatchedSession, emitSubagentSpawn } from './protocol'
-import { SESSION_ID_DISPLAY, ORCHESTRATOR_NAME, SUBAGENT_ID_SUFFIX_LENGTH, generateSubagentFallbackName, resolveSubagentChildName } from './constants'
+import { AgentEventEmitter, SubagentState, TranscriptEntry, WatchedSession, emitSubagentSpawn } from './protocol'
+import { ABANDONED_TIMEOUT_MS, SESSION_ID_DISPLAY, ORCHESTRATOR_NAME, SUBAGENT_ID_SUFFIX_LENGTH, generateSubagentFallbackName, resolveSubagentChildName } from './constants'
 import { readNewFileLines } from './fs-utils'
-import { TranscriptParser } from './transcript-parser'
-import { handlePermissionDetection, PermissionDetectionDelegate } from './permission-detection'
+import { TranscriptParser, isPrompt, subagentIdFromPath } from './transcript-parser'
+import { reportWaitingForUser } from './permission-detection'
 import { createLogger } from './logger'
 
 const log = createLogger('SubagentWatcher')
 
-export interface SubagentWatcherDelegate extends PermissionDetectionDelegate {
+export interface SubagentWatcherDelegate extends AgentEventEmitter {
   getSession(sessionId: string): WatchedSession | undefined
   resetInactivityTimer(sessionId: string): void
 }
 
+/** Read a transcript's .meta.json sidecar (older Claude Code versions write none). */
+function readMeta(jsonlPath: string): Record<string, unknown> {
+  try {
+    const meta: unknown = JSON.parse(fs.readFileSync(jsonlPath.replace(/\.jsonl$/, '.meta.json'), 'utf-8'))
+    return meta && typeof meta === 'object' ? meta as Record<string, unknown> : {}
+  } catch { return {} }
+}
+
 /**
- * Read the .meta.json sidecar file to resolve the subagent's name.
+ * Resolve the subagent's name from its .meta.json sidecar file.
  * Falls back to generateSubagentFallbackName if the meta file is missing or unreadable.
  *
  * For agents that carry no descriptive name in their meta (e.g. Workflow
@@ -34,23 +42,18 @@ export interface SubagentWatcherDelegate extends PermissionDetectionDelegate {
  * a stable name from the transcript file's own id (agent-<hash>.jsonl) so each
  * one renders as a distinct node instead of colliding on a generic label.
  */
-function resolveNameFromMeta(jsonlPath: string, fallbackIndex: number): string {
-  const metaPath = jsonlPath.replace(/\.jsonl$/, '.meta.json')
+function resolveNameFromMeta(jsonlPath: string, meta: Record<string, unknown>, fallbackIndex: number): string {
   // Stable id from the filename, e.g. "agent-a0fb14872db487d5b" → "a0fb14872db487d5b"
   const fileId = path.basename(jsonlPath, '.jsonl')
   const agentId = fileId.replace(/^agent-/, '')
-  try {
-    const raw = fs.readFileSync(metaPath, 'utf-8')
-    const meta = JSON.parse(raw) as Record<string, unknown>
-    const name = resolveSubagentChildName(meta)
-    if (name && name !== 'subagent') return name
-    // No descriptive name (e.g. Workflow subagents: {"agentType":"workflow-subagent"}).
-    // Use the same `<agentType>-<id suffix>` convention as the SubagentStop hook
-    // (hook-server.ts) so hook-emitted completion events resolve to this node.
-    if (typeof meta.agentType === 'string' && meta.agentType) {
-      return `${meta.agentType}-${agentId.slice(-SUBAGENT_ID_SUFFIX_LENGTH)}`
-    }
-  } catch { /* meta file may not exist for older Claude Code versions */ }
+  const name = resolveSubagentChildName(meta)
+  if (name && name !== 'subagent') return name
+  // No descriptive name (e.g. Workflow subagents: {"agentType":"workflow-subagent"}).
+  // Use the same `<agentType>-<id suffix>` convention as the SubagentStop hook
+  // (hook-server.ts) so hook-emitted completion events resolve to this node.
+  if (typeof meta.agentType === 'string' && meta.agentType) {
+    return `${meta.agentType}-${agentId.slice(-SUBAGENT_ID_SUFFIX_LENGTH)}`
+  }
   return generateSubagentFallbackName(agentId, fallbackIndex)
 }
 
@@ -133,11 +136,97 @@ export function scanSubagentsDir(
 
   try {
     // Recurse — Workflow subagents live under subagents/workflows/wf_<id>/.
-    for (const filePath of collectSubagentJsonlFiles(subDir)) {
-      if (session.subagentWatchers.has(filePath)) continue
-      startWatchingSubagentFile(delegate, parser, filePath, sessionId)
-    }
+    const files = collectSubagentJsonlFiles(subDir)
+    const runDirs = new Set(files.map(f => path.dirname(f)).filter(d => path.basename(path.dirname(d)) === 'workflows'))
+    for (const runDir of runDirs) readWorkflowJournal(delegate, parser, runDir, sessionId)
+    startWatchingNewFiles(delegate, parser, files, session)
   } catch (err) { log.debug('Subagent dir scan failed:', err) }
+}
+
+/** Start tailing the files not watched yet, an agent before the ones it launched. */
+function startWatchingNewFiles(
+  delegate: SubagentWatcherDelegate,
+  parser: TranscriptParser,
+  files: readonly string[],
+  session: WatchedSession,
+): void {
+  const depth = (meta: Record<string, unknown>) => (typeof meta.spawnDepth === 'number' ? meta.spawnDepth : 0)
+  const added = files.filter(filePath => !session.subagentWatchers.has(filePath))
+    .map(filePath => ({ filePath, meta: readMeta(filePath) }))
+    .sort((a, b) => depth(a.meta) - depth(b.meta))
+  for (const { filePath, meta } of added) startWatchingSubagentFile(delegate, parser, filePath, meta, session)
+}
+
+/** Pick up new subagent transcripts and everything written to the known ones. */
+export function catchUpSubagents(delegate: SubagentWatcherDelegate, parser: TranscriptParser, sessionId: string): void {
+  scanSubagentsDir(delegate, parser, sessionId)
+  const session = delegate.getSession(sessionId)
+  for (const filePath of [...session?.subagentWatchers.keys() ?? []]) {
+    readSubagentNewLines(delegate, parser, filePath, sessionId)
+  }
+}
+
+/** Complete the Workflow agents whose result was added to the run's `journal.jsonl`.
+ *  It records each agent's finish while the rest of the run goes on. */
+function readWorkflowJournal(
+  delegate: SubagentWatcherDelegate,
+  parser: TranscriptParser,
+  runDir: string,
+  sessionId: string,
+): void {
+  const session = delegate.getSession(sessionId)
+  if (!session) return
+  const journalPath = path.join(runDir, 'journal.jsonl')
+  const position = session.workflowJournals.get(journalPath) ?? { fileSize: 0, fileTail: '' }
+  const result = readNewFileLines(journalPath, position.fileSize, position.fileTail)
+  if (!result) return
+  session.workflowJournals.set(journalPath, { fileSize: result.newSize, fileTail: result.tail })
+
+  for (const line of result.lines) {
+    let entry: { type?: unknown; agentId?: unknown }
+    try { entry = JSON.parse(line) } catch { continue }
+    if (entry?.type !== 'result' || typeof entry.agentId !== 'string') continue
+    const filePath = path.join(runDir, `agent-${entry.agentId}.jsonl`)
+    // Its last entries first, so they don't bring the completed node back
+    readSubagentNewLines(delegate, parser, filePath, sessionId)
+    const state = session.subagentWatchers.get(filePath)
+    if (state) parser.completeWorkflowSubagent(filePath, state, session, ORCHESTRATOR_NAME)
+    session.finishedSubagentIds.add(entry.agentId)
+  }
+}
+
+/** Show the subagents already running when a session is attached. Launches whose
+ *  transcript has been quiet for hours were cut off without a notification. */
+export function emitRunningSubagents(delegate: SubagentWatcherDelegate, parser: TranscriptParser, session: WatchedSession): void {
+  const subagentsDir = path.join(path.dirname(session.filePath), session.sessionId, 'subagents')
+  for (const launch of parser.runningLaunches(session.sessionId)) {
+    let lastWrite = Date.now()
+    if (launch.runId) {
+      lastWrite = newestSubagentMtime(path.join(subagentsDir, 'workflows', launch.runId))
+    } else if (launch.taskId) {
+      lastWrite = fileMtime(path.join(subagentsDir, `agent-${launch.taskId}.jsonl`))
+    }
+    if (Date.now() - lastWrite > ABANDONED_TIMEOUT_MS) {
+      parser.settleLaunch(launch, session)
+    } else if (launch.childName && !session.spawnedSubagents.has(launch.childName)) {
+      session.spawnedSubagents.add(launch.childName)
+      emitSubagentSpawn(delegate, launch.parent, launch.childName, launch.childName, session.sessionId)
+    }
+  }
+}
+
+function fileMtime(filePath: string): number {
+  try { return fs.statSync(filePath).mtimeMs } catch { return 0 }
+}
+
+/** Whether a line shows that a finished agent is working again. Its last entries can
+ *  be written shortly after its finish was recorded elsewhere, so it takes a new
+ *  prompt. An agent only given up as abandoned can also just carry on. */
+function resumesAgent(line: string, abandoned: boolean): boolean {
+  try {
+    const entry = JSON.parse(line) as TranscriptEntry
+    return isPrompt(entry) || (abandoned && entry.type === 'assistant')
+  } catch { return false }
 }
 
 /**
@@ -154,10 +243,7 @@ export function scanExtraSubagentDirs(
   const session = delegate.getSession(sessionId)
   if (!session) return
   for (const dir of dirs) {
-    for (const filePath of collectSubagentJsonlFiles(dir)) {
-      if (session.subagentWatchers.has(filePath)) continue
-      startWatchingSubagentFile(delegate, parser, filePath, sessionId)
-    }
+    startWatchingNewFiles(delegate, parser, collectSubagentJsonlFiles(dir), session)
   }
 }
 
@@ -196,13 +282,15 @@ function startWatchingSubagentFile(
   delegate: SubagentWatcherDelegate,
   parser: TranscriptParser,
   filePath: string,
-  sessionId: string,
+  meta: Record<string, unknown>,
+  session: WatchedSession,
 ): void {
-  const session = delegate.getSession(sessionId)
-  if (!session) return
+  const { sessionId } = session
+  const toolUseId = typeof meta.toolUseId === 'string' ? meta.toolUseId : undefined
+  const launch = parser.linkLaunch(filePath, toolUseId, session)
 
-  // Resolve name from the meta file (deterministic, no queue race)
-  const agentName = resolveNameFromMeta(filePath, session.subagentWatchers.size + 1)
+  // Resolve name from the launch or meta file (deterministic, no queue race)
+  const agentName = launch?.childName ?? resolveNameFromMeta(filePath, meta, session.subagentWatchers.size + 1)
   log.info(`Tailing subagent: ${path.basename(filePath)} as "${agentName}" (session ${sessionId.slice(0, SESSION_ID_DISPLAY)})`)
 
   const state: SubagentState = {
@@ -212,48 +300,52 @@ function startWatchingSubagentFile(
     agentName,
     pendingToolCalls: new Map(),
     seenToolUseIds: new Set(),
-    permissionTimer: null,
-    permissionEmitted: false,
     spawnEmitted: false,
-    completed: false,
+    completed: parser.isFinishedSubagent(filePath, session),
+    toolUseId,
   }
   session.subagentWatchers.set(filePath, state)
 
-  // Pre-scan existing content for dedup IDs and determine if the subagent
-  // is still active (has unmatched tool_use blocks = pending work).
-  const pendingToolUseIds = new Set<string>()
+  // Pre-scan existing content for dedup IDs, the calls still pending and the
+  // agents launched from here.
+  let lastPromptAt: string | undefined
   try {
-    const stat = fs.statSync(filePath)
-    if (stat.size > 0) {
-      const content = fs.readFileSync(filePath, 'utf-8')
-      for (const line of content.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        try {
-          const raw: unknown = JSON.parse(line.trim())
-          const entry = raw as { message?: { content?: Array<{ type: string; id?: string; tool_use_id?: string }> } }
-          if (raw && typeof raw === 'object' && entry.message && Array.isArray(entry.message.content)) {
-            for (const block of entry.message.content) {
-              if (block.type === 'tool_use' && block.id) {
-                state.seenToolUseIds.add(block.id)
-                pendingToolUseIds.add(block.id)
-              } else if (block.type === 'tool_result' && block.tool_use_id) {
-                pendingToolUseIds.delete(block.tool_use_id)
-              }
-            }
-          }
-        } catch { /* skip unparseable subagent transcript lines */ }
-      }
-      state.fileSize = stat.size
+    const existing = readNewFileLines(filePath, 0)
+    for (const line of existing?.lines ?? []) {
+      try {
+        const entry = JSON.parse(line) as TranscriptEntry
+        parser.prescanToolActivity(entry, agentName, state.pendingToolCalls, state.seenToolUseIds, session)
+        if (isPrompt(entry)) lastPromptAt = entry.timestamp
+      } catch { /* skip unparseable subagent transcript lines */ }
+    }
+    if (existing) {
+      state.fileSize = existing.newSize
+      state.fileTail = existing.tail
     }
   } catch (err) { log.debug('Subagent initial read failed:', err) }
 
-  // Only emit spawn for subagents that are still active (have pending work)
-  // AND haven't already been spawned by the transcript parser.
+  // An agent that finished, or was cut off hours ago, can still have an unmatched call
+  const isStale = Date.now() - fileMtime(filePath) >= ABANDONED_TIMEOUT_MS
+  if (state.completed && !isStale && launch?.finishedAt && lastPromptAt && Date.parse(lastPromptAt) > Date.parse(launch.finishedAt)) {
+    // Resumed after its last recorded finish
+    state.completed = false
+    parser.markSubagentResumed(filePath, session)
+  }
+  if (isStale && launch?.running) parser.settleLaunch(launch, session)
+  if (state.completed || isStale) state.pendingToolCalls.clear()
+
+  // Only emit spawn for subagents that are still active AND haven't already
+  // been spawned by the transcript parser.
   const alreadySpawned = session.spawnedSubagents.has(agentName)
-  state.spawnEmitted = pendingToolUseIds.size > 0 || alreadySpawned
-  if (pendingToolUseIds.size > 0 && !alreadySpawned) {
+  const isRunning = !state.completed && !isStale && (state.pendingToolCalls.size > 0 || launch?.running === true)
+  state.spawnEmitted = isRunning || alreadySpawned
+  if (isRunning && !alreadySpawned) {
     session.spawnedSubagents.add(agentName)
-    emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, agentName, agentName, sessionId)
+    emitSubagentSpawn(delegate, launch?.parent ?? ORCHESTRATOR_NAME, agentName, agentName, sessionId)
+  }
+  if (isRunning && !session.inlineProgressAgents.has(agentName)) {
+    parser.emitPendingToolCalls(agentName, state.pendingToolCalls, sessionId)
+    reportWaitingForUser(delegate, agentName, state.pendingToolCalls, sessionId)
   }
 
   // Watch for new content
@@ -280,14 +372,29 @@ export function readSubagentNewLines(
   state.fileSize = result.newSize
   state.fileTail = result.tail
 
+  // Keep the main session alive while subagents are working
+  delegate.resetInactivityTimer(sessionId)
+
   // If inline progress events are handling this subagent, skip event emission
   // from the file watcher to avoid duplicates. We still advance fileSize above
   // so that if inline progress stops (e.g. reconnection), we resume from the
   // correct position without re-emitting old events.
-  if (session.inlineProgressAgents.has(state.agentName)) {
-    // Still keep the session alive — the subagent is working
-    delegate.resetInactivityTimer(sessionId)
-    return
+  if (session.inlineProgressAgents.has(state.agentName)) return
+
+  // The agent had finished but its transcript is being written again. If it was
+  // resumed, revive its node, mirroring how the orchestrator node is resurrected
+  // in resetInactivityTimer.
+  let { lines } = result
+  if (state.completed) {
+    const resumedAt = lines.findIndex(line => resumesAgent(line, state.abandoned === true))
+    const trailing = resumedAt < 0 ? lines : lines.slice(0, resumedAt)
+    for (const line of trailing) parser.processTrailingLine(line, sessionId)
+    if (resumedAt < 0) return
+    lines = lines.slice(resumedAt)
+    state.completed = false
+    state.abandoned = false
+    state.spawnEmitted = false
+    parser.markSubagentResumed(filePath, session)
   }
 
   // Lazily emit spawn on first new content if not already emitted
@@ -299,21 +406,9 @@ export function readSubagentNewLines(
     }
   }
 
-  // Node was completed (e.g. by its Workflow tool_result) but the transcript is
-  // being written again — a resumed run. Revive it, mirroring how the
-  // orchestrator node is resurrected in resetInactivityTimer.
-  if (state.completed) {
-    state.completed = false
-    emitSubagentSpawn(delegate, ORCHESTRATOR_NAME, state.agentName, state.agentName, sessionId)
-  }
-
-  for (const line of result.lines) {
+  for (const line of lines) {
     parser.processTranscriptLine(line, state.agentName, state.pendingToolCalls, state.seenToolUseIds, sessionId)
   }
 
-  // Permission detection for subagent tools
-  handlePermissionDetection(delegate, state.agentName, state.pendingToolCalls, state, sessionId)
-
-  // Keep main session alive while subagents are working
-  delegate.resetInactivityTimer(sessionId)
+  reportWaitingForUser(delegate, state.agentName, state.pendingToolCalls, sessionId)
 }

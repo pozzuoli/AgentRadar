@@ -279,3 +279,58 @@ describe('CodexRolloutParser', () => {
     assert.ok(Number.isFinite(state.contextBreakdown.toolResults))
   })
 })
+
+describe('CodexRolloutParser agent status', () => {
+  function run(...payloads: Array<[string, Record<string, unknown>]>) {
+    const events: AgentEvent[] = []
+    const parser = new CodexRolloutParser({ emit: (e) => events.push(e), elapsed: () => 0 })
+    const state = createCodexRolloutState()
+    for (const [type, payload] of payloads) parser.processLine(JSON.stringify({ type, payload }), state)
+    return { events, state }
+  }
+  const call = (name: string): [string, Record<string, unknown>] =>
+    ['response_item', { type: 'function_call', name, arguments: '{}', call_id: 'c1' }]
+  const output = (text: string): [string, Record<string, unknown>] =>
+    ['response_item', { type: 'function_call_output', call_id: 'c1', output: text }]
+  const failed = (text: string) =>
+    run(call('exec_command'), output(text)).events.some(e => e.type === 'tool_call_end' && e.payload.isError === true)
+
+  it('takes errors from the exit code, not from words in the output', () => {
+    assert.equal(failed(JSON.stringify({ output: 'error: 0 failed', metadata: { exit_code: 0 } })), false)
+    assert.equal(failed(JSON.stringify({ output: 'all quiet', metadata: { exit_code: 3 } })), true)
+    assert.equal(failed('Exit code: 0\nWall time: 1 seconds\nOutput:\nExit code: 1 not found'), false)
+    assert.equal(failed('Wall time: 1 seconds\nProcess exited with code 2\nOutput:\nquiet'), true)
+    assert.equal(failed('Wall time: 1 seconds\nProcess running with session ID 7\nOutput:\nerror: retrying'), false)
+    assert.equal(failed('command failed'), true, 'without an exit code the text still decides')
+  })
+
+  it('waits only for tools that ask the user', () => {
+    const waiting = (name: string) => run(call(name)).events.filter(e => e.type === 'permission_requested').length
+    assert.equal(waiting('request_user_input'), 1)
+    assert.equal(waiting('exec_command'), 0)
+  })
+
+  it('is idle once the turn is complete or aborted, with nothing left pending', () => {
+    for (const type of ['task_complete', 'turn_aborted']) {
+      const { events, state } = run(call('exec_command'), ['event_msg', { type }])
+      assert.equal(events.at(-1)?.type, 'agent_idle')
+      assert.equal(state.pendingToolCalls.size, 0)
+    }
+  })
+
+  const says = (text: string): [string, Record<string, unknown>] =>
+    ['response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }]
+  const started: [string, Record<string, unknown>] = ['event_msg', { type: 'task_started' }]
+  const complete: [string, Record<string, unknown>] = ['event_msg', { type: 'task_complete' }]
+
+  it('goes back to work on a new prompt that repeats an earlier one', () => {
+    const { events } = run(started, says('continue'), complete, started, says('continue'), says('continue'))
+    assert.deepEqual(events.filter(e => e.type === 'message' || e.type === 'agent_idle').map(e => e.type), ['message', 'agent_idle', 'message'])
+  })
+
+  it('forgets the calls of a killed turn when the next one starts', () => {
+    const { events } = run(started, call('request_user_input'), started, says('Go on'),
+      ['response_item', { type: 'function_call', name: 'exec_command', arguments: '{}', call_id: 'c2' }])
+    assert.equal(events.filter(e => e.type === 'permission_requested').length, 1)
+  })
+})

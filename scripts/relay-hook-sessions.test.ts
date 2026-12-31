@@ -146,4 +146,42 @@ describe('relay: sessions that only reach it through hooks', () => {
     const list = later.find(m => m.type === 'session-list')
     assert.deepEqual(list?.sessions.filter((s: { id: string }) => s.id === sessionId).map((s: { label: string }) => s.label), ['Fix login'])
   })
+
+  it('shows the tool a session is in the middle of when it is picked up', async () => {
+    const sessionId = '2b3c4d5e-busy-session'
+    const client = connect(relay)
+    const projectDir = path.join(home, '.claude', 'projects', workspace.replace(/[^a-zA-Z0-9]/g, '-'))
+    fs.mkdirSync(projectDir, { recursive: true })
+    fs.writeFileSync(path.join(projectDir, `${sessionId}.jsonl`), [
+      { type: 'user', message: { role: 'user', content: 'Build it' } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_9', name: 'Bash', input: { command: 'make' } }] } },
+    ].map(e => JSON.stringify(e) + '\n').join(''))
+    await waitFor(() => client.some(m => m.event?.type === 'tool_call_start' && m.event.sessionId === sessionId))
+    assert.equal(client.find(m => m.event?.type === 'tool_call_start' && m.event.sessionId === sessionId)?.event.payload.toolUseId, 'toolu_9')
+  })
+
+  it('keeps background agents running when the main agent stops', async () => {
+    const sessionId = '1a2b3c4d-background-session'
+    const client = connect(relay)
+    const projectDir = path.join(home, '.claude', 'projects', workspace.replace(/[^a-zA-Z0-9]/g, '-'))
+    const entries = [
+      { type: 'user', message: { role: 'user', content: 'Audit the code' } },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Agent', input: { description: 'Audit' } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'Launched.' }] }, toolUseResult: { status: 'async_launched', agentId: 'a1' } },
+    ]
+    fs.mkdirSync(path.join(projectDir, sessionId, 'subagents'), { recursive: true })
+    fs.writeFileSync(path.join(projectDir, sessionId, 'subagents', 'agent-a1.jsonl'), '')
+    fs.writeFileSync(path.join(projectDir, `${sessionId}.jsonl`), entries.map(e => JSON.stringify(e) + '\n').join(''))
+    await waitFor(() => client.some(m => m.type === 'session-started' && m.session.id === sessionId))
+
+    await post(port, hook(sessionId, 'Stop'))
+    await post(port, { ...hook(sessionId, 'SubagentStop'), agent_id: 'a1', agent_type: 'Explore' })
+    const types = client.filter(m => m.event?.sessionId === sessionId).map(m => m.event.type)
+    assert.equal(types.includes('agent_complete'), false)
+    assert.equal(types.at(-2), 'agent_idle')
+    assert.ok(types.includes('subagent_dispatch'), 'the running agent is shown')
+
+    await post(port, hook(sessionId, 'SessionEnd'))
+    assert.deepEqual(client.at(-1)?.event.payload, { name: 'orchestrator', sessionEnd: true })
+  })
 })

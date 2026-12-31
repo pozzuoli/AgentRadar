@@ -4,15 +4,16 @@ import * as path from 'path'
 import * as os from 'os'
 import { AgentEvent, SessionInfo, WatchedSession } from './protocol'
 import {
-  INACTIVITY_TIMEOUT_MS, SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
+  SCAN_INTERVAL_MS, ACTIVE_SESSION_AGE_S, POLL_FALLBACK_MS,
   SESSION_ID_DISPLAY, SYSTEM_PROMPT_BASE_TOKENS, ORCHESTRATOR_NAME,
 } from './constants'
 import type { AgentSessionWatcher, SessionLifecycleEvent } from './session-runtime'
 import { TranscriptParser } from './transcript-parser'
 import { readNewFileLines, foldPathCase } from './fs-utils'
 import { followSession } from './session-relocation'
-import { handlePermissionDetection } from './permission-detection'
-import { scanSubagentsDir, readSubagentNewLines, newestSubagentMtime } from './subagent-watcher'
+import { reportWaitingForUser } from './permission-detection'
+import { closeEndedSession, hasOpenWork, restartInactivityTimer } from './session-liveness'
+import { scanSubagentsDir, readSubagentNewLines, newestSubagentMtime, catchUpSubagents, emitRunningSubagents } from './subagent-watcher'
 import { createLogger } from './logger'
 
 const log = createLogger('SessionWatcher')
@@ -61,7 +62,7 @@ export class SessionWatcher implements AgentSessionWatcher {
     getSession: (sessionId) => this.sessions.get(sessionId),
     fireSessionLifecycle: (event) => this._onSessionLifecycle.fire(event),
     emitContextUpdate: (agentName, session, sessionId) => this.emitContextUpdate(agentName, session, sessionId),
-    scanSubagents: (sessionId) => scanSubagentsDir(this.selfDelegate, this.parser, sessionId),
+    scanSubagents: (sessionId) => catchUpSubagents(this.selfDelegate, this.parser, sessionId),
   })
 
   /** Delegate for subagent/permission modules to call back into this watcher */
@@ -69,7 +70,6 @@ export class SessionWatcher implements AgentSessionWatcher {
     emit: (event: AgentEvent, sessionId?: string) => this.emit(event, sessionId),
     elapsed: (sessionId?: string) => this.elapsed(sessionId),
     getSession: (sessionId: string) => this.sessions.get(sessionId),
-    getLastActivityTime: (sessionId: string) => this.sessions.get(sessionId)?.lastActivityTime,
     resetInactivityTimer: (sessionId: string) => this.resetInactivityTimer(sessionId),
   }
 
@@ -125,7 +125,10 @@ export class SessionWatcher implements AgentSessionWatcher {
           this.emit({ time: 0, type: 'subagent_dispatch', payload: { parent: ORCHESTRATOR_NAME, child: sub.agentName, task: sub.agentName } }, sessionId)
           this.emit({ time: 0, type: 'agent_spawn', payload: { name: sub.agentName, parent: ORCHESTRATOR_NAME, task: sub.agentName, ...(model ? { model } : {}) } }, sessionId)
         }
-        sub.spawnEmitted = false
+        sub.spawnEmitted = session.spawnedSubagents.has(sub.agentName)
+        if (sub.completed) continue
+        this.parser.emitPendingToolCalls(sub.agentName, sub.pendingToolCalls, sessionId)
+        reportWaitingForUser(this.selfDelegate, sub.agentName, sub.pendingToolCalls, sessionId)
       }
 
       for (const [agent, model] of session.modelDetectedAgents) {
@@ -134,6 +137,10 @@ export class SessionWatcher implements AgentSessionWatcher {
           type: 'model_detected',
           payload: { agent, model },
         }, sessionId)
+      }
+      if (!session.sessionCompleted) {
+        this.parser.emitPendingToolCalls(ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
+        reportWaitingForUser(this.selfDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
       }
 
       this._onSessionDetected.fire(sessionId)
@@ -402,6 +409,8 @@ export class SessionWatcher implements AgentSessionWatcher {
       inactivityTimer: null,
       subagentWatchers: new Map(),
       spawnedSubagents: new Set(),
+      finishedSubagentIds: new Set(),
+      workflowJournals: new Map(),
       inlineProgressAgents: new Set(),
       subagentsDirWatcher: null,
       subagentsDir: null,
@@ -409,8 +418,6 @@ export class SessionWatcher implements AgentSessionWatcher {
       labelSet: false,
       model: null,
       modelDetectedAgents: new Map(),
-      permissionTimer: null,
-      permissionEmitted: false,
       contextBreakdown: { systemPrompt: SYSTEM_PROMPT_BASE_TOKENS, userMessages: 0, toolResults: 0, reasoning: 0, subagentResults: 0 },
     }
     this.sessions.set(sessionId, session)
@@ -449,6 +456,9 @@ export class SessionWatcher implements AgentSessionWatcher {
     // the session (e.g. the first user message). These were pre-scanned for dedup/tokens
     // but never emitted as events. Emit them now so the webview shows the full history.
     this.parser.emitCatchUpEntries(catchUpEntries, session, sessionId)
+    this.parser.emitPendingToolCalls(ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
+    emitRunningSubagents(this.selfDelegate, this.parser, session)
+    reportWaitingForUser(this.selfDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
 
     // Watch for new content
     const watchTranscript = () => fs.watch(session.filePath, (eventType) => {
@@ -491,21 +501,26 @@ export class SessionWatcher implements AgentSessionWatcher {
     if (!result) return
     session.fileSize = result.newSize
     session.fileTail = result.tail
+    // First, so a session that had ended is active again before its new events
+    this.resetInactivityTimer(sessionId)
     for (const line of result.lines) {
       this.parser.processTranscriptLine(line, ORCHESTRATOR_NAME, session.pendingToolCalls, session.seenToolUseIds, sessionId, session.seenMessageHashes)
     }
 
-    // Detect permission-gated tool calls (skip Agent/Task — subagents are inherently slow)
-    handlePermissionDetection(this.selfDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, session, sessionId, session.sessionCompleted, true)
+    reportWaitingForUser(this.selfDelegate, ORCHESTRATOR_NAME, session.pendingToolCalls, sessionId)
 
     // Check for new subagent files
     scanSubagentsDir(this.selfDelegate, this.parser, sessionId)
-
-    // Reset inactivity timer — session is still active
-    this.resetInactivityTimer(sessionId)
   }
 
-  /** Reset the inactivity timer. When no new content arrives, emit agent_complete */
+  /** Claude Code reported the end of a session through its SessionEnd hook. */
+  closeSession(sessionId: string): void {
+    const session = this.sessions.get(sessionId)
+    if (session) closeEndedSession(session, this.parser)
+  }
+
+  /** Reset the inactivity timer. When no new content arrives and nothing is still
+   *  running, emit agent_complete */
   private resetInactivityTimer(sessionId: string): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
@@ -531,22 +546,19 @@ export class SessionWatcher implements AgentSessionWatcher {
       this._onSessionLifecycle.fire({ type: 'started', sessionId, label: session.label })
     }
 
-    if (session.inactivityTimer) {
-      clearTimeout(session.inactivityTimer)
-    }
-
-    session.inactivityTimer = setTimeout(() => {
+    restartInactivityTimer(session, () => hasOpenWork(session, this.parser), (abandoned) => {
       if (!session.sessionCompleted && session.sessionDetected) {
-        log.info(`Session ${sessionId.slice(0, SESSION_ID_DISPLAY)} inactive — emitting orchestrator completion`)
+        log.info(`Session ${sessionId.slice(0, SESSION_ID_DISPLAY)} ${abandoned ? 'abandoned' : 'inactive'}, emitting orchestrator completion`)
         session.sessionCompleted = true
+        if (abandoned) this.parser.settleSession(session)
         this.emit({
           time: this.elapsed(sessionId),
           type: 'agent_complete',
-          payload: { name: ORCHESTRATOR_NAME },
+          payload: { name: ORCHESTRATOR_NAME, ...(abandoned ? { sessionEnd: true } : {}) },
         }, sessionId)
         this._onSessionLifecycle.fire({ type: 'ended', sessionId, label: session.label })
       }
-    }, INACTIVITY_TIMEOUT_MS)
+    })
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -597,10 +609,8 @@ export class SessionWatcher implements AgentSessionWatcher {
       session.fileWatcher?.close()
       if (session.pollTimer) { clearInterval(session.pollTimer) }
       if (session.inactivityTimer) { clearTimeout(session.inactivityTimer) }
-      if (session.permissionTimer) { clearTimeout(session.permissionTimer) }
       for (const [, sub] of session.subagentWatchers) {
         sub.watcher?.close()
-        if (sub.permissionTimer) clearTimeout(sub.permissionTimer)
       }
       session.subagentWatchers.clear()
       session.subagentsDirWatcher?.close()

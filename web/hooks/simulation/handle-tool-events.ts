@@ -2,7 +2,7 @@ import { COLORS } from '@/lib/colors'
 import { TOOL_DEDUP_WINDOW_S } from '@/lib/canvas-constants'
 import type { ToolCallNode } from '@/lib/agent-types'
 import { pushTimelineBlock, type ProcessEventContext, type MutableEventState } from './process-event'
-import { appendConversation, asString, asBoolean, LABEL_LEN_PARTICLE, LABEL_LEN_TIMELINE } from './types'
+import { appendConversation, findRunningTool, asString, asBoolean, LABEL_LEN_PARTICLE, LABEL_LEN_TIMELINE } from './types'
 
 /** Extract file path from tool input data or fall back to first token of args */
 function extractFilePath(inputData?: Record<string, unknown>, args?: string): string {
@@ -124,11 +124,14 @@ export function handleToolCallEnd(
   const isSameCall = (tc: ToolCallNode) => tc.agentId === agentName
     && (bothHaveIds(tc, toolUseId) ? tc.toolUseId === toolUseId : tc.toolName === toolName)
 
+  // Hooks and transcript both report each result. The second report must not
+  // disturb what the agent moved on to.
+  const isRepeat = Boolean(toolUseId)
+    && Array.from(state.toolCalls.values()).some(tc => tc.toolUseId === toolUseId && isSameCall(tc) && tc.state !== 'running')
+
   if (agent) {
     state.agents.set(agentName, {
       ...agent,
-      state: isError ? 'error' : 'thinking',
-      currentTool: undefined,
       tokensUsed: agent.tokensUsed + (tokenCost ?? 0),
     })
 
@@ -153,8 +156,20 @@ export function handleToolCallEnd(
       }
     }
 
+    // A parallel call may still be running. If the user was being asked about that
+    // one the agent now looks busy instead of waiting: a prompt is only reported
+    // once and does not say which call it is for.
+    const stillRunning = findRunningTool(state, agentName)
+    if (!isRepeat && agent.state !== 'complete') {
+      state.agents.set(agentName, {
+        ...state.agents.get(agentName)!,
+        state: stillRunning ? 'tool_calling' : isError ? 'error' : 'thinking',
+        currentTool: stillRunning?.toolName,
+      })
+    }
+
     // Timeline block end
-    const entry = state.timelineEntries.get(agentName)
+    const entry = isRepeat ? undefined : state.timelineEntries.get(agentName)
     if (entry) {
       if (isError) {
         const lastBlock = entry.blocks[entry.blocks.length - 1]

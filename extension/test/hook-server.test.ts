@@ -80,4 +80,37 @@ describe('HookServer tool use ids', () => {
       ['tool_call_end', undefined],
     ])
   })
+
+  const send = async (session: string, body: Record<string, unknown>) => {
+    await post(port, { session_id: session, ...body })
+    return events.filter(e => e.sessionId === session)
+  }
+
+  it('reports a failed call as an error with its message', async () => {
+    const [end] = await send('failure', { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_use_id: 'toolu_1', error: 'Exit code 2' })
+    assert.equal(end.payload.isError, true)
+    assert.equal(end.payload.errorMessage, 'Exit code 2')
+    assert.equal(end.payload.result, '[FAILED] Exit code 2')
+  })
+
+  it('keeps the events of a subagent apart from the main agent if its start was missed', async () => {
+    const subagent = { agent_id: 'agent-abcdef', agent_type: 'Explore', tool_name: 'Bash', tool_use_id: 'toolu_1' }
+    await send('late', { hook_event_name: 'PreToolUse', ...subagent })
+    const list = await send('late', { hook_event_name: 'PostToolUse', ...subagent })
+    assert.deepEqual(list.map(e => [e.type, e.payload.agent ?? e.payload.name]), [
+      ['agent_spawn', 'orchestrator'],
+      ['tool_call_start', 'Explore-abcdef'],
+      ['tool_call_end', 'Explore-abcdef'],
+    ])
+  })
+
+  it('takes waiting from prompts and from tools that need an answer', async () => {
+    const types = (list: AgentEvent[]) => list.map(e => e.type)
+    assert.deepEqual(types(await send('n1', { hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'Allow?' })), ['permission_requested'])
+    assert.deepEqual(types(await send('n2', { hook_event_name: 'Notification', notification_type: 'elicitation_dialog' })), ['permission_requested'])
+    assert.deepEqual(types(await send('n3', { hook_event_name: 'Notification', notification_type: 'auth_success' })), [])
+    assert.deepEqual(types(await send('n4', { hook_event_name: 'Notification', notification_type: 'idle_prompt' })), ['agent_idle'])
+    assert.deepEqual(types(await send('n5', { hook_event_name: 'PreToolUse', tool_name: 'ExitPlanMode', tool_input: {} })),
+      ['agent_spawn', 'tool_call_start', 'permission_requested'])
+  })
 })

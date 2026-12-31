@@ -25,8 +25,6 @@ function makeSubagentState(agentName: string, overrides: Partial<SubagentState> 
     agentName,
     pendingToolCalls: new Map(),
     seenToolUseIds: new Set(),
-    permissionTimer: null,
-    permissionEmitted: false,
     spawnEmitted: true,
     completed: false,
     ...overrides,
@@ -51,6 +49,8 @@ function makeSession(): WatchedSession {
     inactivityTimer: null,
     subagentWatchers: new Map(),
     spawnedSubagents: new Set(),
+    finishedSubagentIds: new Set(),
+    workflowJournals: new Map(),
     inlineProgressAgents: new Set(),
     subagentsDirWatcher: null,
     subagentsDir: path.join(path.sep, 'proj', SESSION_ID, 'subagents'),
@@ -58,8 +58,6 @@ function makeSession(): WatchedSession {
     labelSet: false,
     model: null,
     modelDetectedAgents: new Map(),
-    permissionTimer: null,
-    permissionEmitted: false,
     contextBreakdown: { systemPrompt: 0, userMessages: 0, toolResults: 0, reasoning: 0, subagentResults: 0 },
   }
 }

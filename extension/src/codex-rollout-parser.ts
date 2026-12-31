@@ -26,12 +26,18 @@
  *                   only. event_msg.exec_command_end / patch_apply_end are
  *                   parallel signals and are skipped.
  *
+ * Status: a turn ends with event_msg task_complete or turn_aborted, which makes
+ *   the agent idle. The one wait for the user that rollouts record is a pending
+ *   request_user_input call: approval prompts are not written to them, so a
+ *   command waiting for approval looks the same as one that is running.
+ *
  * Subagents: Codex does not currently expose subagent spawning in rollouts.
  * The parser emits a single orchestrator; if Codex adds spawn_agent / wait_agent
  * in future, add mapping here.
  */
 
 import { AgentEvent } from './protocol'
+import { reportWaitingForUser } from './permission-detection'
 import {
   ORCHESTRATOR_NAME, HASH_PREFIX_MAX, MESSAGE_MAX, PREVIEW_MAX, RESULT_MAX,
   SYSTEM_PROMPT_BASE_TOKENS, SYSTEM_CONTENT_PREFIXES,
@@ -73,6 +79,8 @@ export interface CodexRolloutState {
   pendingToolCalls: Map<string, PendingCodexToolCall>
   /** Content hashes of already-emitted messages (for dedup across replays). */
   seenMessageHashes: Set<string>
+  /** A turn started and its prompt has not been read yet. */
+  awaitingPrompt: boolean
   /** Running token breakdown. */
   contextBreakdown: CodexContextBreakdown
   /** Orchestrator agent_spawn emitted flag. */
@@ -92,6 +100,7 @@ export function createCodexRolloutState(): CodexRolloutState {
     label: null,
     pendingToolCalls: new Map(),
     seenMessageHashes: new Set(),
+    awaitingPrompt: false,
     contextBreakdown: {
       systemPrompt: SYSTEM_PROMPT_BASE_TOKENS,
       userMessages: 0,
@@ -251,6 +260,31 @@ function extractOutputString(raw: FunctionCallOutputPayload['output']): string {
   return ''
 }
 
+/** Exit code line Codex puts above `Output:` in plain-text command results. */
+const EXIT_CODE_LINE = /^(?:Exit code:|Process exited with code) (-?\d+)\s*$/m
+/** Same place, for a command that is still going in the background. */
+const STILL_RUNNING_LINE = /^Process running with session ID /m
+
+/** Whether a tool call failed. Uses the exit code Codex records with the output,
+ *  as JSON metadata or as a header line, and only without one looks at the text. */
+function isFailedOutput(raw: FunctionCallOutputPayload['output'], output: string): boolean {
+  let envelope: unknown = raw
+  if (typeof raw === 'string') {
+    try { envelope = JSON.parse(raw) } catch { envelope = null }
+  }
+  if (isRecord(envelope) && isRecord(envelope.metadata) && typeof envelope.metadata.exit_code === 'number') {
+    return envelope.metadata.exit_code !== 0
+  }
+  const outputAt = output.search(/^Output:/m)
+  if (outputAt >= 0) {
+    const header = output.slice(0, outputAt)
+    const exitCode = header.match(EXIT_CODE_LINE)
+    if (exitCode) return exitCode[1] !== '0'
+    if (STILL_RUNNING_LINE.test(header)) return false
+  }
+  return detectError(output)
+}
+
 /** Pull the first "*** Update File: /path" line out of an apply_patch body. */
 function extractPatchFilePath(patch: string): string | undefined {
   const m = patch.match(/^\*\*\* (?:Update File|Add File|Delete File):\s*(.+)$/m)
@@ -368,10 +402,13 @@ export class CodexRolloutParser {
     if (!text) return
 
     const hash = `${role}:${text.slice(0, HASH_PREFIX_MAX)}`
-    if (state.seenMessageHashes.has(hash)) return
+    // The prompt of a new turn is new even if it repeats an earlier one ("continue")
+    const isNewPrompt = role === 'user' && state.awaitingPrompt
+    if (state.seenMessageHashes.has(hash) && !isNewPrompt) return
     state.seenMessageHashes.add(hash)
 
     if (role === 'user') {
+      state.awaitingPrompt = false
       state.contextBreakdown.userMessages += estimateTokensFromText(text)
       if (!state.label) {
         state.label = text.slice(0, PREVIEW_MAX)
@@ -416,6 +453,7 @@ export class CodexRolloutParser {
         inputData: extractInputData(name, args ?? {}),
       },
     })
+    this.reportWaiting(state)
   }
 
   private handleFunctionCallOutput(payload: FunctionCallOutputPayload, state: CodexRolloutState): void {
@@ -430,7 +468,7 @@ export class CodexRolloutParser {
     const tokenCost = estimateTokenCost(pending.name, output)
     state.contextBreakdown.toolResults += tokenCost
 
-    const isError = detectError(output)
+    const isError = isFailedOutput(payload.output, output)
     const discovery = buildDiscovery(pending.name, pending.filePath, output)
 
     this.delegate.emit({
@@ -447,6 +485,7 @@ export class CodexRolloutParser {
       },
     })
     this.emitContextUpdate(state)
+    this.reportWaiting(state)
   }
 
   private handleCustomToolCall(payload: CustomToolCallPayload, state: CodexRolloutState): void {
@@ -518,12 +557,36 @@ export class CodexRolloutParser {
         return this.handleAgentReasoning(payload, state)
       case 'token_count':
         return this.handleTokenCount(payload, state)
+      case 'task_started':
+      case 'turn_started':
+        // A call still pending is left over from a turn that was killed
+        if (state.pendingToolCalls.size > 0) this.handleTurnEnd(state)
+        state.awaitingPrompt = true
+        return
+      case 'task_complete':
+      case 'turn_complete':
+      case 'turn_aborted':
+        return this.handleTurnEnd(state)
       // Other event_msg types are either mirrors of response_item content
       // (agent_message, user_message, exec_command_end, patch_apply_end) or
-      // metadata we don't currently surface (task_started, task_complete,
-      // turn_aborted, context_compacted — the latter paired with the
-      // top-level `compacted` record which we handle authoritatively).
+      // metadata we don't currently surface (context_compacted, which is paired
+      // with the top-level `compacted` record that we handle authoritatively).
     }
+  }
+
+  /** The turn finished or was interrupted: the agent waits for the next prompt.
+   *  Calls without an output by now were cut off. */
+  private handleTurnEnd(state: CodexRolloutState): void {
+    state.pendingToolCalls.clear()
+    this.delegate.emit({
+      time: this.delegate.elapsed(),
+      type: 'agent_idle',
+      payload: { name: ORCHESTRATOR_NAME },
+    })
+  }
+
+  private reportWaiting(state: CodexRolloutState): void {
+    reportWaitingForUser(this.delegate, ORCHESTRATOR_NAME, state.pendingToolCalls)
   }
 
   /** Codex reports authoritative token usage per turn. Prefer it over our

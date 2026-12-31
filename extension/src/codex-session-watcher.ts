@@ -16,11 +16,12 @@ import * as path from 'path'
 import * as os from 'os'
 import { AgentEvent, SessionInfo } from './protocol'
 import {
-  ACTIVE_SESSION_AGE_S, INACTIVITY_TIMEOUT_MS, ORCHESTRATOR_NAME,
+  ACTIVE_SESSION_AGE_S, ORCHESTRATOR_NAME,
   POLL_FALLBACK_MS, SCAN_INTERVAL_MS, SESSION_ID_DISPLAY,
 } from './constants'
 import { readNewFileLines } from './fs-utils'
 import { createLogger } from './logger'
+import { restartInactivityTimer } from './session-liveness'
 import {
   CodexRolloutParser, CodexRolloutState, createCodexRolloutState,
 } from './codex-rollout-parser'
@@ -351,6 +352,12 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
     if (session.sessionCompleted) {
       session.sessionCompleted = false
       this._onSessionLifecycle.fire({ type: 'started', sessionId, label: session.label })
+      this._onEvent.fire({
+        time: (Date.now() - session.sessionStartTime) / 1000,
+        type: 'agent_spawn',
+        payload: { name: ORCHESTRATOR_NAME, isMain: true, task: session.label, runtime: 'codex' },
+        sessionId,
+      })
       log.info(`Session ${sessionId.slice(0, SESSION_ID_DISPLAY)} re-activated after idle`)
     }
 
@@ -365,8 +372,8 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
   private resetInactivityTimer(sessionId: string): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
-    if (session.inactivityTimer) { clearTimeout(session.inactivityTimer) }
-    session.inactivityTimer = setTimeout(() => {
+    // A session with a pending tool call is not finished, however quiet
+    restartInactivityTimer(session, () => session.rolloutState.pendingToolCalls.size > 0, () => {
       if (session.sessionCompleted) return
       session.sessionCompleted = true
       this._onEvent.fire({
@@ -376,7 +383,7 @@ export class CodexSessionWatcher implements AgentSessionWatcher {
         sessionId,
       })
       this._onSessionLifecycle.fire({ type: 'ended', sessionId, label: session.label })
-    }, INACTIVITY_TIMEOUT_MS)
+    })
   }
 
   dispose(): void {
