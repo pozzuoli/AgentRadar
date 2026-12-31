@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Removed all usage telemetry. This fork sends none, and the `AGENT_FLOW_TELEMETRY` and `DO_NOT_TRACK` switches are gone with it. The web app scripts also turn off Next.js's own telemetry
+- Updated `next`, `vite`, `postcss` and `concurrently` to releases that fix known security advisories
+- Fix: `pnpm run dev` and `pnpm run dev:demo` now work in the Windows default shell
+- The Next.js dev server now listens on `127.0.0.1` only
+- The dev relay now removes its discovery file when its terminal closes (SIGHUP)
+- CI runs the tests on Windows as well as Linux
+
 ## 0.9.7
 
 - Fix: sessions that only reach Agent Flow through hooks now get their own tab (#113, #116)
