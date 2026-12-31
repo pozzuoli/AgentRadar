@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * vscode:uninstall script — runs when the extension is uninstalled.
- * Removes Agent Flow hooks from ALL known Claude Code settings files,
- * then deletes the entire ~/.claude/agent-flow/ directory.
+ * Removes AgentRadar hooks from ALL known Claude Code settings files,
+ * then deletes the entire ~/.claude/agentradar/ directory.
  *
  * Sources for workspace discovery (checked in order, deduplicated):
  * 1. workspaces.json manifest — persists across crashes/restarts
@@ -13,11 +13,10 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const HOOK_COMMAND_MARKER = 'agent-flow/hook.js';
-// Legacy Agent Flow HTTP hooks used the bare hook server origin. Other tools'
-// loopback hooks (with a path) must be left alone. Mirrors src/hook-entries.ts.
-const LEGACY_HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/?$/;
-const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agent-flow');
+const HOOK_COMMAND_MARKER = 'agentradar/hook.js';
+// Only our own command hook is removed. Other tools' hooks, upstream Agent Flow's
+// included, must be left alone. Mirrors src/hook-entries.ts.
+const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agentradar');
 const MANIFEST_PATH = path.join(DISCOVERY_DIR, 'workspaces.json');
 
 // ─── Remove hooks from a settings file ─────────────────────────────────────
@@ -32,13 +31,14 @@ function removeHooksFromFile(settingsPath) {
     let changed = false;
     for (const [event, entries] of Object.entries(hooks)) {
       if (!Array.isArray(entries)) { continue; }
-      const filtered = entries.filter(entry => {
-        return !entry.hooks?.some(h =>
-          h.command?.replace(/\\/g, '/').includes(HOOK_COMMAND_MARKER) ||
-          (typeof h.url === 'string' && LEGACY_HOOK_URL_RE.test(h.url)),
-        );
+      let removed = false;
+      const filtered = entries.flatMap(entry => {
+        const others = entry.hooks?.filter(h => !h.command?.replace(/\\/g, '/').includes(HOOK_COMMAND_MARKER));
+        if (!others || others.length === entry.hooks.length) { return [entry]; }
+        removed = true;
+        return others.length ? [{ ...entry, hooks: others }] : [];
       });
-      if (filtered.length !== entries.length) {
+      if (removed) {
         changed = true;
         if (filtered.length === 0) {
           delete hooks[event];
@@ -103,5 +103,5 @@ for (const workspace of collectWorkspaces()) {
   removeHooksFromFile(path.join(workspace, '.claude', 'settings.local.json'));
 }
 
-// 3. Delete entire agent-flow directory (manifest, discovery files, hook script)
+// 3. Delete entire agentradar directory (manifest, discovery files, hook script)
 try { fs.rmSync(DISCOVERY_DIR, { recursive: true, force: true }); } catch { /* best effort */ }

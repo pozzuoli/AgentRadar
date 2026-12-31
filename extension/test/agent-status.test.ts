@@ -82,7 +82,7 @@ let delegate: SubagentWatcherDelegate & TranscriptParserDelegate
 let parser: TranscriptParser
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-status-'))
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-status-'))
   session = makeSession(root)
   events = []
   delegate = {

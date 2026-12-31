@@ -1,6 +1,6 @@
 /**
  * Runs the vscode:uninstall script against a sandboxed HOME and checks it
- * removes only Agent Flow's hooks.
+ * removes only AgentRadar's hooks.
  */
 
 import { describe, it } from 'node:test'
@@ -13,16 +13,15 @@ import { execFileSync } from 'node:child_process'
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'uninstall.js')
 
 describe('uninstall script', { skip: process.platform === 'win32' && 'HOME override is POSIX-only' }, () => {
-  it("removes Agent Flow hooks and keeps other tools' loopback hooks", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-uninstall-'))
+  it("removes AgentRadar hooks and keeps other tools' loopback hooks", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-uninstall-'))
     const settingsPath = path.join(home, '.claude', 'settings.json')
     const foreign = { hooks: [{ type: 'http', url: 'http://127.0.0.1:19847/hook/9207692e/stop' }] }
-    fs.mkdirSync(path.join(home, '.claude', 'agent-flow'), { recursive: true })
+    fs.mkdirSync(path.join(home, '.claude', 'agentradar'), { recursive: true })
     fs.writeFileSync(settingsPath, JSON.stringify({
       model: 'opus',
       hooks: {
-        Stop: [foreign, { hooks: [{ type: 'command', command: `"node" "${home}/.claude/agent-flow/hook.js"` }] }],
-        SessionStart: [{ hooks: [{ type: 'http', url: 'http://127.0.0.1:52341' }] }],
+        Stop: [foreign, { hooks: [{ type: 'command', command: `"node" "${home}/.claude/agentradar/hook.js"` }] }],
       },
     }))
 
@@ -32,6 +31,35 @@ describe('uninstall script', { skip: process.platform === 'win32' && 'HOME overr
       model: 'opus',
       hooks: { Stop: [foreign] },
     })
-    assert.equal(fs.existsSync(path.join(home, '.claude', 'agent-flow')), false)
+    assert.equal(fs.existsSync(path.join(home, '.claude', 'agentradar')), false)
+  })
+
+  it('leaves upstream Agent Flow hooks and its folder alone', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-uninstall-'))
+    const settingsPath = path.join(home, '.claude', 'settings.json')
+    const upstreamDir = path.join(home, '.claude', 'agent-flow')
+    const command = { type: 'command', command: `"node" "${upstreamDir}/hook.js"` }
+    const http = { type: 'http', url: 'http://127.0.0.1:52341' }
+    const ours = { type: 'command', command: `"node" "${home}/.claude/agentradar/hook.js"` }
+    fs.mkdirSync(upstreamDir, { recursive: true })
+    fs.writeFileSync(path.join(upstreamDir, 'hook.js'), '// upstream')
+    fs.mkdirSync(path.join(home, '.claude', 'agentradar'), { recursive: true })
+    fs.writeFileSync(settingsPath, JSON.stringify({
+      hooks: {
+        Stop: [{ hooks: [command] }, { hooks: [ours] }, { hooks: [command, ours] }],
+        SessionStart: [{ hooks: [http] }],
+      },
+    }))
+
+    execFileSync(process.execPath, [SCRIPT], { env: { ...process.env, HOME: home } })
+
+    assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf-8')), {
+      hooks: {
+        Stop: [{ hooks: [command] }, { hooks: [command] }],
+        SessionStart: [{ hooks: [http] }],
+      },
+    })
+    assert.equal(fs.readFileSync(path.join(upstreamDir, 'hook.js'), 'utf-8'), '// upstream')
+    assert.equal(fs.existsSync(path.join(home, '.claude', 'agentradar')), false)
   })
 })

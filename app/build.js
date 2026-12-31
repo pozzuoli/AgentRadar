@@ -3,7 +3,7 @@
  * Builds the standalone web app package:
  *   1. Builds the webview UI via Vite (into app/dist/webview/)
  *   2. Bundles the app entry via esbuild (into app/dist/app.js)
- *   3. Copies the root README so npm shows it on the package page
+ *   3. Copies the root README, LICENSE and NOTICE into the package
  */
 'use strict'
 
@@ -15,7 +15,7 @@ const path = require('path')
 const ROOT = path.join(__dirname, '..')
 const APP_DIR = __dirname
 
-console.log('Building Agent Flow app...\n')
+console.log('Building AgentRadar app...\n')
 
 // 1. Build the webview UI
 console.log('[1/3] Building webview...')
@@ -42,8 +42,10 @@ esbuild.buildSync({
   logLevel: 'warning',
 })
 
-// 3. README for the npm package page
-console.log('\n[3/3] Copying README...')
-fs.copyFileSync(path.join(ROOT, 'README.md'), path.join(APP_DIR, 'README.md'))
+// 3. README for the package page; license and notice travel with the package
+console.log('\n[3/3] Copying README, LICENSE and NOTICE...')
+for (const file of ['README.md', 'LICENSE', 'NOTICE']) {
+  fs.copyFileSync(path.join(ROOT, file), path.join(APP_DIR, file))
+}
 
 console.log('\nDone! Package ready in app/dist/')

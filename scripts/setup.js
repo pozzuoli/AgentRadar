@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Standalone setup script for Agent Flow.
+ * Standalone setup script for AgentRadar.
  *
  * Performs the same hook configuration that the VS Code extension does on
  * activation, so developers can run the webview in dev mode without needing
  * to launch the extension in the debugger first.
  *
  * What it does:
- *   1. Installs the hook forwarding script at ~/.claude/agent-flow/hook.js
+ *   1. Installs the hook forwarding script at ~/.claude/agentradar/hook.js
  *   2. Configures Claude Code hooks in ~/.claude/settings.json
  */
 'use strict'
@@ -17,14 +17,14 @@ const path = require('path')
 const os = require('os')
 const { execFileSync } = require('child_process')
 
-const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agent-flow')
+const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agentradar')
 const HOOK_SCRIPT_PATH = path.join(DISCOVERY_DIR, 'hook.js')
 const SETTINGS_PATH = path.join(os.homedir(), '.claude', 'settings.json')
 
 const HOOK_TIMEOUT_S = 2
 const HOOK_SAFETY_MARGIN_MS = 500
 const HOOK_FORWARD_TIMEOUT_MS = 1000
-const HOOK_COMMAND_MARKER = 'agent-flow/hook.js'
+const HOOK_COMMAND_MARKER = 'agentradar/hook.js'
 
 // ─── Resolve node path ──────────────────────────────────────────────────────
 
@@ -43,7 +43,7 @@ function resolveNodePath() {
 
 function getHookScriptContent() {
   return `#!/usr/bin/env node
-// Agent Flow hook forwarder v3 — installed by the Agent Flow setup script.
+// AgentRadar hook forwarder v3 — installed by the AgentRadar setup script.
 // Claude Code invokes this as a command hook. It reads a discovery directory to
 // find live extension instances, checks their PIDs, and forwards the event via
 // HTTP POST. Dead instances are cleaned up automatically.
@@ -55,7 +55,7 @@ const os = require('os');
 
 setTimeout(() => process.exit(0), ${HOOK_TIMEOUT_S * 1000 - HOOK_SAFETY_MARGIN_MS});
 
-const DIR = path.join(os.homedir(), '.claude', 'agent-flow');
+const DIR = path.join(os.homedir(), '.claude', 'agentradar');
 const IS_WIN = process.platform === 'win32';
 
 function normPath(p) {
@@ -151,22 +151,30 @@ function ensureHookScript() {
 
 // ─── Configure Claude Code hooks ────────────────────────────────────────────
 
-// Legacy Agent Flow HTTP hooks pointed at the bare hook server origin
-// (http://127.0.0.1:<port>). Other tools register loopback HTTP hooks too,
-// usually with a path, so only the bare origin counts as ours.
+// Only the command hook that runs our own script is ours. Loopback HTTP hooks,
+// bare origin included, belong to other tools (upstream Agent Flow among them).
 // Mirrors extension/src/hook-entries.ts.
-const LEGACY_HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/?$/
 
 const HOOK_EVENTS = [
   'SessionStart', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure',
   'SubagentStart', 'SubagentStop', 'Notification', 'Stop', 'SessionEnd',
 ]
 
-function isAgentFlowHook(entry) {
-  return !!entry?.hooks?.some(h =>
-    h.command?.replace(/\\/g, '/').includes(HOOK_COMMAND_MARKER) ||
-    (typeof h.url === 'string' && LEGACY_HOOK_URL_RE.test(h.url)),
-  )
+function isOwnHookDef(h) {
+  return !!h.command?.replace(/\\/g, '/').includes(HOOK_COMMAND_MARKER)
+}
+
+function isAgentRadarHook(entry) {
+  return !!entry?.hooks?.some(isOwnHookDef)
+}
+
+/** Drop our hooks from `entries`. Hooks of other tools sharing an entry stay. */
+function withoutOwnHooks(entries) {
+  return entries.flatMap(entry => {
+    if (!isAgentRadarHook(entry)) return [entry]
+    const others = entry.hooks.filter(h => !isOwnHookDef(h))
+    return others.length ? [{ ...entry, hooks: others }] : []
+  })
 }
 
 /**
@@ -215,7 +223,7 @@ function configureHooks(settingsPath = SETTINGS_PATH, hookCommand) {
   const existingHooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {}
   for (const event of HOOK_EVENTS) {
     const existing = Array.isArray(existingHooks[event]) ? existingHooks[event] : []
-    existingHooks[event] = [...existing.filter(entry => !isAgentFlowHook(entry)), hookEntry]
+    existingHooks[event] = [...withoutOwnHooks(existing), hookEntry]
   }
   settings.hooks = existingHooks
 
@@ -233,7 +241,7 @@ function isAlreadySetup(settingsPath = SETTINGS_PATH, hookScriptPath = HOOK_SCRI
   const hooks = settings?.hooks
   if (!hooks || typeof hooks !== 'object') return false
   return Object.values(hooks).some(entries =>
-    Array.isArray(entries) && entries.some(entry => isAgentFlowHook(entry)),
+    Array.isArray(entries) && entries.some(entry => isAgentRadarHook(entry)),
   )
 }
 
@@ -248,19 +256,19 @@ function ensureSetup() {
   console.log('')
 }
 
-module.exports = { ensureSetup, isAgentFlowHook, configureHooks, isAlreadySetup }
+module.exports = { ensureSetup, isAgentRadarHook, configureHooks, isAlreadySetup }
 
 // Run directly: node scripts/setup.js [--force]
 if (require.main === module) {
   const force = process.argv.includes('--force')
 
   if (!force && isAlreadySetup()) {
-    console.log('Agent Flow is already set up. Run with --force to reconfigure.')
+    console.log('AgentRadar is already set up. Run with --force to reconfigure.')
     process.exit(0)
   }
 
-  console.log('Setting up Agent Flow...\n')
+  console.log('Setting up AgentRadar...\n')
   ensureHookScript()
   if (!configureHooks()) process.exit(1)
-  console.log('\nDone! New sessions will stream events to Agent Flow.')
+  console.log('\nDone! New sessions will stream events to AgentRadar.')
 }

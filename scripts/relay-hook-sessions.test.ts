@@ -11,10 +11,10 @@ import type { Relay } from './relay'
 
 // The relay reads ~/.claude at load time: point HOME at a scratch dir first
 // so the test never touches the real discovery or projects folders.
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-relay-home-'))
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-relay-home-'))
 process.env.HOME = home
 process.env.USERPROFILE = home
-const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-relay-ws-')))
+const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-relay-ws-')))
 
 // relay.ts pulls in hook-server.ts, which imports `vscode`; use the relay build's shim.
 function requireWithVscodeShim<T>(id: string): T {
@@ -90,7 +90,7 @@ describe('relay: sessions that only reach it through hooks', () => {
   before(async () => {
     const { createRelay } = requireWithVscodeShim<typeof import('./relay')>('./relay')
     relay = await createRelay({ workspace, runtime: 'claude' })
-    const discoveryDir = path.join(home, '.claude', 'agent-flow')
+    const discoveryDir = path.join(home, '.claude', 'agentradar')
     const [file] = fs.readdirSync(discoveryDir)
     port = JSON.parse(fs.readFileSync(path.join(discoveryDir, file), 'utf-8')).port
   })

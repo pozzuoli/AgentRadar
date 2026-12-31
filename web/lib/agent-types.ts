@@ -1,4 +1,4 @@
-// Agent Visualizer Types — Holographic Edition v2
+// AgentRadar Types — Holographic Edition v2
 // Now with actual information visibility
 
 export type AgentState = 'idle' | 'thinking' | 'tool_calling' | 'complete' | 'error' | 'paused' | 'waiting_permission'

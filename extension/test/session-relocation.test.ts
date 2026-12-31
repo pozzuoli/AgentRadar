@@ -75,7 +75,7 @@ function write(rel: string, content: string) {
 }
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-relocation-'))
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-relocation-'))
   events = []
   session = makeSession(path.join(root, REPO, `${SESSION_ID}.jsonl`))
   delegate = {

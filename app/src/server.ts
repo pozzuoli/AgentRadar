@@ -8,6 +8,7 @@ import { exec, execFile } from 'child_process'
 import { createRelay } from '../../scripts/relay'
 import { serveStatic } from './static'
 import { isLoopbackHost } from '../../extension/src/request-guard'
+import { listenErrorMessage } from './listen-error'
 
 interface ServerOptions {
   port: number
@@ -41,6 +42,12 @@ export async function startServer(options: ServerOptions) {
 
     res.writeHead(404)
     res.end('Not found')
+  })
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(listenErrorMessage(err, port))
+    relay.dispose()
+    process.exit(1)
   })
 
   server.listen(port, '127.0.0.1', () => {

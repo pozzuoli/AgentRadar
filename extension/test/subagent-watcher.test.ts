@@ -19,7 +19,7 @@ describe('collectSubagentJsonlFiles', () => {
   let root: string
 
   before(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-subagents-'))
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-subagents-'))
     // Flat subagent (Task/fork) — already worked before the fix.
     fs.writeFileSync(path.join(root, 'agent-flat.jsonl'), '')
     fs.writeFileSync(path.join(root, 'agent-flat.meta.json'), '{}')
@@ -68,7 +68,7 @@ describe('newestSubagentMtime', () => {
   const HOUR = 60 * 60
 
   before(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-mtime-'))
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-mtime-'))
     const now = Math.floor(Date.now() / 1000)
     // Flat subagent transcript — stale (2h old).
     const flat = path.join(root, 'agent-flat.jsonl')

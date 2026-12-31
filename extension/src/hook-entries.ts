@@ -12,25 +12,26 @@ import { ClaudeHookDef, ClaudeHookEntry } from './protocol'
 import { HOOK_COMMAND_MARKER } from './discovery'
 
 /**
- * Legacy Agent Flow HTTP hooks pointed straight at the hook server's origin
- * (`http://127.0.0.1:<port>`, no path). Other tools also register loopback
- * HTTP hooks, usually with a path, so we must only ever match the bare origin.
+ * Only the command hook that runs our own script is ours. Loopback HTTP hooks,
+ * bare origin included, belong to other tools (upstream Agent Flow among them).
  */
-const LEGACY_HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/?$/
-
-export function isLegacyAgentFlowHookUrl(url: string | undefined): boolean {
-  return typeof url === 'string' && LEGACY_HOOK_URL_RE.test(url)
+function isOwnHookDef(h: ClaudeHookDef): boolean {
+  // Normalize backslashes so Windows paths (C:\...\agentradar\hook.js) match.
+  return !!h.command?.replace(/\\/g, '/').includes(HOOK_COMMAND_MARKER)
 }
 
-function isAgentFlowHookDef(h: ClaudeHookDef): boolean {
-  // Normalize backslashes so Windows paths (C:\...\agent-flow\hook.js) match.
-  return !!h.command?.replace(/\\/g, '/').includes(HOOK_COMMAND_MARKER) ||
-    isLegacyAgentFlowHookUrl(h.url)
+/** Check whether a single hook entry holds an AgentRadar hook */
+export function isAgentRadarHook(entry: ClaudeHookEntry): boolean {
+  return !!entry?.hooks?.some(isOwnHookDef)
 }
 
-/** Check whether a single hook entry belongs to Agent Flow */
-export function isAgentFlowHook(entry: ClaudeHookEntry): boolean {
-  return !!entry?.hooks?.some(isAgentFlowHookDef)
+/** Drop our hooks from `entries`. Hooks of other tools sharing an entry stay. */
+function withoutOwnHooks(entries: ClaudeHookEntry[]): ClaudeHookEntry[] {
+  return entries.flatMap(entry => {
+    if (!isAgentRadarHook(entry)) { return [entry] }
+    const others = entry.hooks!.filter(h => !isOwnHookDef(h))
+    return others.length ? [{ ...entry, hooks: others }] : []
+  })
 }
 
 export type SettingsReadResult =
@@ -70,10 +71,10 @@ export function writeJsonAtomic(filePath: string, value: unknown): void {
 }
 
 /**
- * Replace Agent Flow's entries for each event with `hookEntry`, leaving every
+ * Replace AgentRadar's hooks for each event with `hookEntry`, leaving every
  * other tool's hooks untouched. Mutates and returns `settings`.
  */
-export function mergeAgentFlowHooks(
+export function mergeAgentRadarHooks(
   settings: Record<string, unknown>,
   hookEntry: ClaudeHookEntry,
   events: readonly string[],
@@ -81,45 +82,17 @@ export function mergeAgentFlowHooks(
   const hooks = (settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {}) as Record<string, unknown>
   for (const event of events) {
     const existing = Array.isArray(hooks[event]) ? hooks[event] as ClaudeHookEntry[] : []
-    hooks[event] = [...existing.filter(entry => !isAgentFlowHook(entry)), hookEntry]
+    hooks[event] = [...withoutOwnHooks(existing), hookEntry]
   }
   settings.hooks = hooks
   return settings
 }
 
-/** True if any event in `settings` has an Agent Flow hook. */
-export function hasAgentFlowHook(settings: Record<string, unknown>): boolean {
+/** True if any event in `settings` has an AgentRadar hook. */
+export function hasAgentRadarHook(settings: Record<string, unknown>): boolean {
   const hooks = settings.hooks
   if (!hooks || typeof hooks !== 'object') { return false }
   return Object.values(hooks).some(entries =>
-    Array.isArray(entries) && entries.some(entry => isAgentFlowHook(entry as ClaudeHookEntry)),
+    Array.isArray(entries) && entries.some(entry => isAgentRadarHook(entry as ClaudeHookEntry)),
   )
-}
-
-/**
- * Rewrite legacy Agent Flow HTTP hooks into command hooks in place.
- * Returns true if anything changed.
- */
-export function migrateLegacyHttpHooks(
-  settings: Record<string, unknown>,
-  hookCommand: string,
-  timeoutS: number,
-): boolean {
-  const hooks = settings.hooks
-  if (!hooks || typeof hooks !== 'object') { return false }
-  let changed = false
-  for (const entries of Object.values(hooks)) {
-    if (!Array.isArray(entries)) { continue }
-    for (const entry of entries as ClaudeHookEntry[]) {
-      for (const h of entry?.hooks ?? []) {
-        if (!isLegacyAgentFlowHookUrl(h.url)) { continue }
-        delete h.url
-        h.type = 'command'
-        h.command = hookCommand
-        if (h.timeout === undefined) { h.timeout = timeoutS }
-        changed = true
-      }
-    }
-  }
-  return changed
 }

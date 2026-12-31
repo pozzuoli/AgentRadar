@@ -15,7 +15,7 @@ import type { AgentEvent } from '../src/protocol'
 import { CodexSessionWatcher } from '../src/codex-session-watcher'
 
 // The watchers resolve their folders from the home dir: never touch the real one
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-inactivity-'))
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-inactivity-'))
 process.env.HOME = home
 process.env.USERPROFILE = home
 process.env.CODEX_HOME = path.join(home, '.codex')
