@@ -151,7 +151,7 @@ export class SessionWatcher implements AgentSessionWatcher {
     // Scope to the current workspace so we only watch sessions for this project
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
     if (workspaceFolder) {
-      // Claude Code encodes project paths: /Users/simon/my_project → -Users-simon-my-project
+      // Claude Code encodes project paths: /Users/me/my_project → -Users-me-my-project
       // Resolve symlinks first, then replace /, \, : (drive letter), and _ with -
       let resolved = workspaceFolder
       try { resolved = fs.realpathSync(resolved) } catch { /* use original if realpathSync fails */ }

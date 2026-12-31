@@ -3,12 +3,12 @@ import { strict as assert } from 'node:assert'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
-import { configureHooks, isAgentFlowHook, isAlreadySetup } from './setup'
+import { configureHooks, isAgentRadarHook, isAlreadySetup } from './setup'
 
-const HOOK_CMD = '"/usr/bin/node" "/home/u/.claude/agent-flow/hook.js"'
+const HOOK_CMD = '"/usr/bin/node" "/home/u/.claude/agentradar/hook.js"'
 
 function tmpSettings(content?: unknown): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-setup-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentradar-setup-'))
   const file = path.join(dir, '.claude', 'settings.json')
   if (content !== undefined) {
     fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -31,15 +31,15 @@ function quietly<T>(fn: () => T): T {
 const foreignHttp = { hooks: [{ type: 'http', url: 'http://127.0.0.1:19847/hook/9207692e/session-start' }] }
 const foreignCommand = { hooks: [{ type: 'command', command: 'other-tool notify' }] }
 
-test('isAgentFlowHook matches only our own hooks', () => {
-  assert.equal(isAgentFlowHook({ hooks: [{ command: HOOK_CMD }] }), true)
-  assert.equal(isAgentFlowHook({ hooks: [{ command: '"C:\\node.exe" "C:\\Users\\u\\.claude\\agent-flow\\hook.js"' }] }), true)
-  assert.equal(isAgentFlowHook({ hooks: [{ type: 'http', url: 'http://127.0.0.1:52341' }] }), true)
-  assert.equal(isAgentFlowHook({ hooks: [{ type: 'http', url: 'http://127.0.0.1:52341/' }] }), true)
-  assert.equal(isAgentFlowHook(foreignHttp), false)
-  assert.equal(isAgentFlowHook({ hooks: [{ type: 'http', url: 'http://127.0.0.1:8080/hooks' }] }), false)
-  assert.equal(isAgentFlowHook(foreignCommand), false)
-  assert.equal(isAgentFlowHook({}), false)
+test('isAgentRadarHook matches only our own hooks', () => {
+  assert.equal(isAgentRadarHook({ hooks: [{ command: HOOK_CMD }] }), true)
+  assert.equal(isAgentRadarHook({ hooks: [{ command: '"C:\\node.exe" "C:\\Users\\u\\.claude\\agentradar\\hook.js"' }] }), true)
+  assert.equal(isAgentRadarHook({ hooks: [{ type: 'http', url: 'http://127.0.0.1:52341' }] }), false)
+  assert.equal(isAgentRadarHook({ hooks: [{ type: 'http', url: 'http://127.0.0.1:52341/' }] }), false)
+  assert.equal(isAgentRadarHook(foreignHttp), false)
+  assert.equal(isAgentRadarHook({ hooks: [{ type: 'http', url: 'http://127.0.0.1:8080/hooks' }] }), false)
+  assert.equal(isAgentRadarHook(foreignCommand), false)
+  assert.equal(isAgentRadarHook({}), false)
 })
 
 test("configureHooks keeps other tools' loopback HTTP hooks (#73)", () => {
@@ -50,14 +50,13 @@ test("configureHooks keeps other tools' loopback HTTP hooks (#73)", () => {
   assert.deepEqual(hooks.SessionStart[0], foreignHttp)
   assert.deepEqual(hooks.Stop.slice(0, 2), [foreignHttp, foreignCommand])
   for (const event of ['SessionStart', 'PreToolUse', 'Stop', 'SessionEnd']) {
-    assert.equal(hooks[event].filter(isAgentFlowHook).length, 1, event)
+    assert.equal(hooks[event].filter(isAgentRadarHook).length, 1, event)
   }
 })
 
-test('configureHooks replaces previous Agent Flow hooks instead of duplicating them', () => {
-  const legacy = { hooks: [{ type: 'http', url: 'http://127.0.0.1:52341' }] }
-  const old = { hooks: [{ type: 'command', command: '"/old/node" "/home/u/.claude/agent-flow/hook.js"', timeout: 2 }] }
-  const file = tmpSettings({ hooks: { PreToolUse: [legacy, old, foreignCommand] } })
+test('configureHooks replaces previous AgentRadar hooks instead of duplicating them', () => {
+  const old = { hooks: [{ type: 'command', command: '"/old/node" "/home/u/.claude/agentradar/hook.js"', timeout: 2 }] }
+  const file = tmpSettings({ hooks: { PreToolUse: [old, foreignCommand] } })
   quietly(() => configureHooks(file, HOOK_CMD))
   quietly(() => configureHooks(file, HOOK_CMD))
 
@@ -98,4 +97,27 @@ test("isAlreadySetup ignores other tools' loopback hooks", () => {
 
   quietly(() => configureHooks(file, HOOK_CMD))
   assert.equal(isAlreadySetup(file, hookScript), true)
+})
+
+test('configureHooks leaves upstream Agent Flow hooks in place', () => {
+  const command = { type: 'command', command: '"/usr/bin/node" "/home/u/.claude/agent-flow/hook.js"', timeout: 2 }
+  const http = { type: 'http', url: 'http://127.0.0.1:52341' }
+  const shared = { matcher: '*', hooks: [command, { type: 'command', command: HOOK_CMD }] }
+  const file = tmpSettings({ hooks: { Stop: [{ hooks: [command] }, { hooks: [http] }, shared] } })
+  assert.equal(quietly(() => configureHooks(file, HOOK_CMD)), true)
+
+  assert.deepEqual(read(file).hooks.Stop, [
+    { hooks: [command] },
+    { hooks: [http] },
+    { matcher: '*', hooks: [command] },
+    { hooks: [{ type: 'command', command: HOOK_CMD, timeout: 2 }] },
+  ])
+})
+
+test('isAlreadySetup is false when only upstream Agent Flow is set up', () => {
+  const upstream = { type: 'command', command: '"/usr/bin/node" "/home/u/.claude/agent-flow/hook.js"' }
+  const file = tmpSettings({ hooks: { SessionStart: [{ hooks: [upstream] }] } })
+  const hookScript = path.join(path.dirname(file), 'hook.js')
+  fs.writeFileSync(hookScript, '')
+  assert.equal(isAlreadySetup(file, hookScript), false)
 })

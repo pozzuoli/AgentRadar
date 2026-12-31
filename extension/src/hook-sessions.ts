@@ -1,5 +1,5 @@
 /**
- * Routing for Claude Code hook events, and the sessions that reach Agent Flow
+ * Routing for Claude Code hook events, and the sessions that reach AgentRadar
  * only through hooks.
  *
  * A session normally gets its tab when the session watcher finds its

@@ -1,5 +1,5 @@
 /**
- * Request checks for Agent Flow's loopback HTTP servers: the hook server, the
+ * Request checks for AgentRadar's loopback HTTP servers: the hook server, the
  * standalone app server and the dev relay.
  *
  * Kept free of `vscode` so scripts/ and app/ can share it.

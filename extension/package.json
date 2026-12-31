@@ -1,13 +1,13 @@
 {
-  "name": "agent-flow",
-  "displayName": "Agent Flow",
+  "name": "agentradar",
+  "displayName": "AgentRadar",
   "description": "Real-time visualization of Claude Code and Codex agent orchestration",
-  "version": "0.9.7",
-  "publisher": "simon-p",
+  "version": "0.10.0",
+  "publisher": "pozzuoli",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/patoles/agent-flow"
+    "url": "https://github.com/pozzuoli/AgentRadar"
   },
   "icon": "media/icon.png",
   "engines": {
@@ -23,23 +23,23 @@
     "commands": [
       {
         "command": "agentVisualizer.open",
-        "title": "Open Agent Flow",
-        "category": "Agent Flow"
+        "title": "Open AgentRadar",
+        "category": "AgentRadar"
       },
       {
         "command": "agentVisualizer.openToSide",
-        "title": "Open Agent Flow to Side",
-        "category": "Agent Flow"
+        "title": "Open AgentRadar to Side",
+        "category": "AgentRadar"
       },
       {
         "command": "agentVisualizer.connectToAgent",
         "title": "Connect to Running Agent",
-        "category": "Agent Flow"
+        "category": "AgentRadar"
       },
       {
         "command": "agentVisualizer.configureHooks",
         "title": "Configure Claude Code Hooks",
-        "category": "Agent Flow"
+        "category": "AgentRadar"
       }
     ],
     "keybindings": [
@@ -50,7 +50,7 @@
       }
     ],
     "configuration": {
-      "title": "Agent Flow",
+      "title": "AgentRadar",
       "properties": {
         "agentVisualizer.runtime": {
           "type": "string",
@@ -82,7 +82,7 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "cp ../README.md ./README.md && pnpm run build:all",
+    "vscode:prepublish": "cp ../README.md ../LICENSE ../NOTICE . && pnpm run build:all",
     "build": "node esbuild.js",
     "build:webview": "cd ../web && pnpm run build:webview",
     "build:all": "pnpm run build:webview && pnpm run build",

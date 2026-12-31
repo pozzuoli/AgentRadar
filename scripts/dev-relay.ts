@@ -11,7 +11,7 @@ import { isLoopbackHost } from '../extension/src/request-guard'
 async function main() {
   const workspace = process.argv[2] || process.cwd()
 
-  console.log('Starting Agent Flow dev relay...\n')
+  console.log('Starting AgentRadar dev relay...\n')
   console.log(`Workspace: ${workspace}`)
 
   const relay = await createRelay({ workspace, verbose: true })
@@ -45,7 +45,15 @@ async function main() {
     }
 
     res.writeHead(200, { 'Content-Type': 'text/plain' })
-    res.end('Agent Flow Dev Relay')
+    res.end('AgentRadar Dev Relay')
+  })
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(err.code === 'EADDRINUSE'
+      ? `Port ${DEFAULT_RELAY_PORT} is already in use. Stop the program using it and try again.`
+      : `Could not start the dev relay: ${err.message}`)
+    relay.dispose()
+    process.exit(1)
   })
 
   server.listen(DEFAULT_RELAY_PORT, '127.0.0.1', () => {

@@ -21,6 +21,8 @@ What you expected to happen.
 If applicable, add screenshots to help explain the issue.
 
 **Environment**
-- VS Code version:
-- Agent Flow version:
+- AgentRadar version:
+- Browser app or VS Code extension:
+- Browser or VS Code version:
+- Node version:
 - OS:

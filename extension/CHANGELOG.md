@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
+First release of AgentRadar, a fork of [Agent Flow](https://github.com/patoles/agent-flow) by Simon Patole. Entries for 0.9.7 and earlier are upstream Agent Flow's history.
+
+- Renamed to AgentRadar, with a new logo. Packages are `agentradar` (extension) and `agentradar-app` (command `agentradar`). VS Code command and setting ids (`agentVisualizer.*`) are unchanged
+- The discovery and hook folder is now `~/.claude/agentradar`, and `AGENT_FLOW_RUNTIME` is now `AGENTRADAR_RUNTIME`
+- AgentRadar can be installed beside upstream Agent Flow: setup and uninstall leave its hooks and folder alone. Old bare-origin HTTP hooks (`http://127.0.0.1:<port>`) are no longer treated as ours, migrated or removed
+- Builds of this fork made before the rename used the upstream names. Their hooks in `~/.claude/settings.json` (command path `agent-flow/hook.js`) are not removed automatically
+- A port that is already taken now ends the standalone app with a clear message and a non-zero exit code
 - Removed all usage telemetry. This fork sends none, and the `AGENT_FLOW_TELEMETRY` and `DO_NOT_TRACK` switches are gone with it. The web app scripts also turn off Next.js's own telemetry
 - Updated `next`, `vite`, `postcss` and `concurrently` to releases that fix known security advisories
 - Fix: `pnpm run dev` and `pnpm run dev:demo` now work in the Windows default shell

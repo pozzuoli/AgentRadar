@@ -26,7 +26,7 @@ import {
 import { setLogLevel } from '../extension/src/logger'
 
 const MAX_EVENT_BUFFER = 5000
-const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agent-flow')
+const DISCOVERY_DIR = path.join(os.homedir(), '.claude', 'agentradar')
 const CLAUDE_DIR = path.join(os.homedir(), '.claude', 'projects')
 
 let relayCreated = false
@@ -380,15 +380,15 @@ export type RelayRuntimeMode = 'claude' | 'codex' | 'auto'
 export interface RelayOptions {
   workspace: string
   verbose?: boolean
-  /** Which runtimes to watch. Defaults to AGENT_FLOW_RUNTIME env var, or 'auto'.
+  /** Which runtimes to watch. Defaults to AGENTRADAR_RUNTIME env var, or 'auto'.
    *  Mirrors the extension's `agentVisualizer.runtime` setting so users of the
-   *  dev relay and `npx agent-flow-app` have a way to opt out of one runtime. */
+   *  dev relay and `node app/dist/app.js` have a way to opt out of one runtime. */
   runtime?: RelayRuntimeMode
 }
 
 function resolveRuntimeMode(explicit?: RelayRuntimeMode): RelayRuntimeMode {
   if (explicit === 'claude' || explicit === 'codex' || explicit === 'auto') return explicit
-  const raw = process.env.AGENT_FLOW_RUNTIME
+  const raw = process.env.AGENTRADAR_RUNTIME
   return raw === 'claude' || raw === 'codex' ? raw : 'auto'
 }
 

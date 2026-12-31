@@ -9,7 +9,7 @@ import {
 } from './discovery'
 import {
   readSettingsFile, writeJsonAtomic,
-  mergeAgentFlowHooks, hasAgentFlowHook, migrateLegacyHttpHooks,
+  mergeAgentRadarHooks, hasAgentRadarHook,
 } from './hook-entries'
 import { createLogger } from './logger'
 
@@ -31,12 +31,12 @@ function readGlobalSettings(): Record<string, unknown> | null {
 // ─── Detection ────────────────────────────────────────────────────────────────
 
 function hooksAlreadyConfigured(): boolean {
-  if (hasAgentFlowHooks(GLOBAL_SETTINGS_PATH)) { return true }
+  if (hasAgentRadarHooks(GLOBAL_SETTINGS_PATH)) { return true }
 
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
   if (workspaceFolder) {
     const projectPath = path.join(workspaceFolder, '.claude', 'settings.local.json')
-    if (hasAgentFlowHooks(projectPath)) {
+    if (hasAgentRadarHooks(projectPath)) {
       // Backfill manifest for workspaces configured before the manifest existed
       addWorkspaceToManifest(workspaceFolder)
       return true
@@ -46,13 +46,13 @@ function hooksAlreadyConfigured(): boolean {
   return false
 }
 
-function hasAgentFlowHooks(settingsPath: string): boolean {
+function hasAgentRadarHooks(settingsPath: string): boolean {
   const result = readSettingsFile(settingsPath)
   if (!result.ok) {
     log.debug('Failed to read hooks settings:', result.error)
     return false
   }
-  return hasAgentFlowHook(result.settings)
+  return hasAgentRadarHook(result.settings)
 }
 
 // ─── Configure ────────────────────────────────────────────────────────────────
@@ -74,49 +74,16 @@ export async function configureClaudeHooks(): Promise<void> {
     // permissions, env and other tools' hooks.
     log.error(`Not configuring hooks, could not parse ${GLOBAL_SETTINGS_PATH}:`, result.error)
     vscode.window.showErrorMessage(
-      `Agent Flow could not read ${GLOBAL_SETTINGS_PATH} (${result.error}). Fix the file and run "Agent Flow: Configure Claude Code Hooks" again.`,
+      `AgentRadar could not read ${GLOBAL_SETTINGS_PATH} (${result.error}). Fix the file and run "AgentRadar: Configure Claude Code Hooks" again.`,
     )
     return
   }
 
-  writeJsonAtomic(GLOBAL_SETTINGS_PATH, mergeAgentFlowHooks(result.settings, hookEntry, HOOK_EVENTS))
+  writeJsonAtomic(GLOBAL_SETTINGS_PATH, mergeAgentRadarHooks(result.settings, hookEntry, HOOK_EVENTS))
 
   vscode.window.showInformationMessage(
-    'Claude Code hooks configured. New sessions will stream events to Agent Flow.',
+    'Claude Code hooks configured. New sessions will stream events to AgentRadar.',
   )
-}
-
-// ─── Migration ────────────────────────────────────────────────────────────────
-
-/** Replace legacy Agent Flow HTTP hooks with command hooks. Called once on activation.
- *  Caller must call ensureHookScript() first. */
-export function migrateHttpHooks(): void {
-  const pathsToCheck: string[] = [GLOBAL_SETTINGS_PATH]
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
-  if (workspaceFolder) {
-    pathsToCheck.push(path.join(workspaceFolder, '.claude', 'settings.local.json'))
-  }
-
-  const hookCommand = getHookCommand()
-
-  for (const settingsPath of pathsToCheck) {
-    const result = readSettingsFile(settingsPath)
-    if (!result.ok) {
-      log.debug(`Skipping hook migration for ${settingsPath}:`, result.error)
-      continue
-    }
-    try {
-      if (!migrateLegacyHttpHooks(result.settings, hookCommand, HOOK_TIMEOUT_S)) { continue }
-      writeJsonAtomic(settingsPath, result.settings)
-      log.info(`Migrated HTTP hooks → command hooks in ${settingsPath}`)
-      // Ensure migrated project-level hooks are tracked in the manifest
-      if (workspaceFolder && settingsPath.includes(workspaceFolder)) {
-        addWorkspaceToManifest(workspaceFolder)
-      }
-    } catch (err) {
-      log.error(`Failed to migrate ${settingsPath}:`, err)
-    }
-  }
 }
 
 // ─── Claude Code Environment ─────────────────────────────────────────────────
